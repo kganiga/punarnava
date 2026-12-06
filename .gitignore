@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+out/
+books/
+*.pdf
+*.epub
+.DS_Store
+data/lexicon/base/
+.pytest_cache/

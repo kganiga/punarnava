@@ -1,0 +1,9 @@
+# torch: install separately (CPU build), see SETUP.md
+pymupdf
+opencv-python-headless
+numpy
+huggingface_hub
+regex
+typst
+pytest
+pywebview

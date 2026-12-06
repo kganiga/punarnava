@@ -397,14 +397,15 @@ function renderPair(scanEl, textEl, C, { reveal = false, onWord = null, marks = 
   scanEl.innerHTML = C.image ? `<div class="sv">
       <img src="${C.image}" alt="Scan of page ${C.number || C.page}">
       ${size ? (C.blocks || []).map((b, k) => owner[k] == null ? "" :
-        `<div class="blk ${animate ? "flash" : ""}" data-p="${owner[k]}" style="${boxStyle(b.rect, size)};${animate ? `animation-delay:${owner[k] * 160}ms` : ""}"></div>`).join("") : ""}
+        `<div class="blk" data-p="${owner[k]}" style="${boxStyle(b.rect, size)}"></div>`).join("") : ""}
       <div class="sv-box" hidden></div></div>` : `<div class="none">No scan image for this page</div>`;
   textEl.innerHTML = C.paragraphs.map((p, i) => {
     const head = /^#+ /.test(p.text);                // Markdown heading: show it as a heading
     const html = wordsHtml(p.text, p.tokens, (marks || {})[i] || {}).replace(/^#+ /, m => `<span class="md">${m}</span>`);
-    return `<p data-p="${i}" class="${head ? "h " : ""}${animate ? "rise" : ""}" style="${animate ? `animation-delay:${i * 160}ms` : ""}">${html}</p>`;
+    return `<p data-p="${i}" class="${head ? "h" : ""}">${html}</p>`;
   }).join("")
     || `<p class="muted">This page has no text (a picture, or blank).</p>`;
+  if (animate) penWrite(scanEl, textEl);
   const link = (i, on) => { $$(`[data-p="${i}"]`, scanEl).forEach(x => x.classList.toggle("on", on)); $(`p[data-p="${i}"]`, textEl)?.classList.toggle("on", on); };
   $$("p[data-p]", textEl).forEach(p => { p.onmouseenter = () => link(p.dataset.p, true); p.onmouseleave = () => link(p.dataset.p, false); });
   $$(".blk", scanEl).forEach(b => {
@@ -428,6 +429,41 @@ function renderPair(scanEl, textEl, C, { reveal = false, onWord = null, marks = 
   });
 }
 const pad = (b, p) => [b[0] - p, b[1] - p, b[2] + p, b[3] + p];
+
+/* Old-style writing: a pen inks the new page word by word, as a scribe copying a palm-leaf
+   manuscript into a book, while the block being copied glows on the scan. Pure display: the
+   OCR has already finished this page, so it costs nothing, and Motion off skips it. */
+function penWrite(scanEl, textEl) {
+  cancelAnimationFrame(textEl._pen);
+  const words = $$(".w", textEl), paras = $$("p[data-p]", textEl);
+  if (!words.length) return;
+  textEl.classList.add("writing");
+  const nib = document.createElement("div"); nib.className = "nib";
+  nib.innerHTML = `<svg viewBox="0 0 24 24"><path d="M3 21l3.5-1 11-11-2.5-2.5-11 11z"/><path d="M14 6.5l3.5-3.5 3 3-3.5 3.5"/></svg>`;
+  textEl.appendChild(nib);
+  const total = Math.min(6000, Math.max(2500, words.length * 24)), t0 = performance.now();
+  let shown = 0, curP = -1;
+  const step = t => {
+    if (!textEl.isConnected) return;
+    const n = Math.min(words.length, Math.ceil((t - t0) / total * words.length));
+    for (; shown < n; shown++) words[shown].classList.add("inked");
+    const last = words[Math.max(0, shown - 1)], p = last.closest("p");
+    paras.forEach(x => { if (x.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING) x.classList.add("inked-all"); });
+    if (+p.dataset.p !== curP) {
+      $$(".blk.writing", scanEl).forEach(b => b.classList.remove("writing"));
+      curP = +p.dataset.p; $$(`.blk[data-p="${curP}"]`, scanEl).forEach(b => b.classList.add("writing"));
+    }
+    const r = last.getBoundingClientRect(), base = textEl.getBoundingClientRect();
+    nib.style.transform = `translate(${r.right - base.left + textEl.scrollLeft}px, ${r.top - base.top + textEl.scrollTop - 14}px)`;
+    if (shown < words.length) textEl._pen = requestAnimationFrame(step);
+    else {
+      textEl.classList.remove("writing"); paras.forEach(x => x.classList.add("inked-all"));
+      $$(".blk.writing", scanEl).forEach(b => b.classList.remove("writing"));
+      nib.classList.add("lift"); setTimeout(() => nib.remove(), 600);
+    }
+  };
+  textEl._pen = requestAnimationFrame(step);
+}
 
 /* ---------- live reading ---------- */
 function renderLive() {
@@ -536,6 +572,9 @@ function renderNow(running) {
   el.innerHTML = `<div class="now-card">
       <div class="now-thumb">${S.readingImg ? `<img src="${S.readingImg}" alt="">` : ""}<div class="sweep"></div></div>
       <div class="grow"><div class="small muted">Reading now</div><div class="now-p">Page ${S.reading}</div>
+        <svg class="leaf" viewBox="0 0 240 26" aria-hidden="true"><rect x="1" y="2" width="238" height="22" rx="11"/>
+          <circle cx="40" cy="13" r="2.2"/><circle cx="200" cy="13" r="2.2"/>
+          <path class="etch" d="M14 9 H232"/><path class="etch e2" d="M14 13 H34 M46 13 H194 M206 13 H230"/><path class="etch e3" d="M14 17 H226"/></svg>
         <div class="now-bar"><i id="nowBar"></i></div><div class="tiny muted" id="nowTxt"></div></div></div>`;
   const tick = () => {
     if (!$("#nowBar")) return clearInterval(S.tick);

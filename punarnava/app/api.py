@@ -543,10 +543,10 @@ def _live(self, book_id: str, since: int = 0, since_reading: int = 0):
     out = {"pages": total_pages, "done": done, "timing": timing[-400:], "latest": latest,
            "job": self.job.snapshot(), "reading": None}
     if self.job.running and self.job.kind == "ocr" and self.job.book == book_id:
-        pending = [int(p.stem[1:]) for p in (d / "images").glob("p[0-9][0-9][0-9][0-9].png")
+        pending = [p for p in (d / "images").glob("p[0-9][0-9][0-9][0-9].png")
                    if not (d / "json" / f"{p.stem}.json").exists()]
-        if pending:
-            n = max(pending)
+        if pending:            # the page being read is the newest image without its text yet
+            n = int(max(pending, key=lambda p: p.stat().st_mtime).stem[1:])
             out["reading"] = n
             img = d / "images" / f"p{n:04d}.png"
             out["reading_since"] = img.stat().st_mtime if img.exists() else None

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import regex
 
-from .. import autofix, flagging, publish, telugu
+from .. import autofix, bookmeta, flagging, publish, telugu, wordbox
 from ..dictionary import Dictionary, spellcheck
 from ..imageio import imread
 from ..lexicon import Lexicon
@@ -107,11 +107,25 @@ class Api:
                                              file_types=("PDF files (*.pdf)",))
         return res[0] if res else None
 
+    def suggest_metadata(self, pdf_path: str):
+        """Title/author guesses for a PDF about to be added: PDF metadata, then file name."""
+        src = Path((pdf_path or "").strip().strip('"'))
+        if not src.is_file() or src.suffix.lower() != ".pdf":
+            return None
+        return bookmeta.suggest(src)
+
+    def metadata_options(self, book_id: str):
+        """Guesses for a book already in the library, now including its OCR'd title page."""
+        d = self._book(book_id)
+        meta = _read_json(d / "book.json", {})
+        return bookmeta.suggest(d / "source.pdf", d, Path(meta.get("original", "")).name)
+
     def add_book(self, pdf_path: str, title: str, author: str = ""):
         src = Path(pdf_path.strip().strip('"'))
         if not src.is_file() or src.suffix.lower() != ".pdf":
             raise ValueError(f"Not a PDF file: {src}")
-        title = title.strip() or src.stem
+        if not title.strip():
+            title = bookmeta.suggest(src).get("title") or src.stem
         d = library_root() / _slug(title)
         d.mkdir(parents=True)
         shutil.copy2(src, d / "source.pdf")
@@ -292,9 +306,49 @@ class Api:
         pages = self._clean_pages(d)
         para = pages[f["page"] - 1][f["para"]] if f["para"] < len(pages[f["page"] - 1]) else ""
         counts = _book_counts(self, d)
-        return f | {"paragraph": para, "crop": self._crop(d, f, para),
+        scan = self._scan(d, f["page"], f["word"], para, f["start"])
+        return f | {"paragraph": para, "crop": scan["crop"] if scan else None, "scan": scan,
+                    "count": sum(x["word"] == f["word"] for x in flags.values()),
                     "tokens": spellcheck(para, self.dic, counts) if para else [],
                     "lookup": self.dic.lookup(f["word"], counts)}
+
+    def _scan(self, d: Path, page: int, word: str, para: str, start: int = -1, pad: int = 40,
+              have=None):
+        """Crop of the scan around the block holding the word, with the word's box.
+
+        Coordinates are page-image pixels; `rect` is the crop's place on the page, so the UI
+        can draw the word box on the crop or on the whole page."""
+        def blocks_of(n):
+            return _read_json(d / "json" / f"p{n:04d}.json", {}).get("blocks", [])
+
+        page_no = page                                    # a paragraph may continue on the next page
+        if not wordbox.pick_block(blocks_of(page), word, para)[1] and                 wordbox.pick_block(blocks_of(page + 1), word, para)[1]:
+            page_no = page + 1
+        img_path = d / "images" / f"p{page_no:04d}.png"
+        img = imread(img_path) if img_path.exists() else None
+        if img is None:
+            return None
+        loc = wordbox.locate(img, blocks_of(page_no), word, para, start)
+        H, W = img.shape[:2]
+        if loc:
+            x0, y0, x1, y1 = loc["block"]
+            rect = [max(0, x0 - pad), max(0, y0 - pad), min(W, x1 + pad), min(H, y1 + pad)]
+        else:
+            rect = [0, 0, W, H]
+        return {"page": page_no, "size": [W, H], "rect": rect,
+                "box": loc["box"] if loc else None, "line": loc["line"] if loc else None,
+                "exact": bool(loc and loc["exact"]),
+                "crop": None if have is True or have == rect else _encode_img(img[rect[1]:rect[3], rect[0]:rect[2]])}
+
+    def word_box(self, book_id: str, page: int, para: int, start: int, word: str, have=None):
+        """Box of any word of a paragraph (clicked in review or compare). `have`: the crop rect
+        the UI already shows (the image is not resent if it is unchanged), or true for no image."""
+        d = self._book(book_id)
+        files = [f for f in _text_files(d) if f.stem == f"p{page:04d}"]   # clean text, else raw
+        paras = [p.strip() for p in files[0].read_text(encoding="utf-8").split("\n\n")
+                 if p.strip()] if files else []
+        text = paras[para] if 0 <= para < len(paras) else ""
+        return self._scan(d, page, word, text, start, have=have)
 
     def _crop(self, d: Path, f: dict, para: str):
         """Crop of the scan around the block containing the word (falls back to the page)."""
@@ -344,7 +398,7 @@ class Api:
             lex.add_correction(word, value)
             self.dic.add_approved([w for w in value.split() if w])
         elif action == "skip":
-            targets = [f]
+            targets = [x for x in flags if x["word"] == word] if all_occurrences else [f]
         else:
             raise ValueError(action)
 
@@ -352,13 +406,16 @@ class Api:
             if t["id"] not in review or t["id"] == flag_id:
                 review[t["id"]] = {"action": action, "value": value, "t": time.time()}
         _write_json(d / "review.json", review)
-        return {"decided": len(targets), "summary": self._summary(d)}
+        ids = [t["id"] for t in targets if review[t["id"]]["action"] == action]
+        return {"decided": len(targets), "ids": ids, "summary": self._summary(d)}
 
-    def review_undo(self, book_id: str, flag_id: str):
-        """Reopen a decision (text fixes stay; edit the paragraph to change them)."""
+    def review_undo(self, book_id: str, flag_id, *more):
+        """Reopen decisions (one id or a list). Text fixes stay; the UI restores the paragraph."""
         d = self._book(book_id)
         review = _read_json(d / "review.json", {})
-        review.pop(flag_id, None)
+        ids = (flag_id if isinstance(flag_id, list) else [flag_id]) + list(more)
+        for i in ids:
+            review.pop(i, None)
         _write_json(d / "review.json", review)
         return True
 
@@ -412,6 +469,17 @@ class Api:
     def page_image(self, book_id: str, page: int):
         p = self._book(book_id) / "images" / f"p{page:04d}.png"
         return _encode_crop(p, None) if p.exists() else None
+
+
+def _encode_img(img, max_w: int = 1400) -> str | None:
+    import cv2
+    if img is None or not img.size:
+        return None
+    if img.shape[1] > max_w:
+        scale = max_w / img.shape[1]
+        img = cv2.resize(img, (max_w, max(1, int(img.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".png", img)
+    return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode() if ok else None
 
 
 def _encode_crop(img_path: Path, bbox, max_w: int = 1400) -> str:
@@ -480,8 +548,11 @@ def _live(self, book_id: str, since: int = 0, since_reading: int = 0):
         if pending:
             n = max(pending)
             out["reading"] = n
+            img = d / "images" / f"p{n:04d}.png"
+            out["reading_since"] = img.stat().st_mtime if img.exists() else None
+            out["now"] = time.time()
             if n != since_reading:
-                out["reading_image"] = _thumb(d / "images" / f"p{n:04d}.png", 520)
+                out["reading_image"] = _thumb(img, 360)
     if latest and latest != since:
         tf = d / "text" / f"p{latest:04d}.md"
         out["latest_text"] = tf.read_text(encoding="utf-8")[:2500] if tf.exists() else ""
@@ -526,14 +597,21 @@ def _spellcheck(self, book_id: str, page: int, para: int):
     return {"text": text, "tokens": spellcheck(text, self.dic, _book_counts(self, d))}
 
 
-def _compare(self, book_id: str, page: int):
-    """Read & compare: scan beside the (clean) text, with dictionary status per word."""
+def _compare(self, book_id: str, page: int, by_number: bool = False):
+    """Read & compare: scan beside the (clean) text, with dictionary status per word.
+
+    `page` is a position in the list of read pages (the slider), or with by_number=True the
+    book page number itself (the live view, where pages can finish out of order)."""
     d = self._book(book_id)
     files = _text_files(d)
+    if by_number:
+        pos = [i for i, f in enumerate(files) if f.stem == f"p{page:04d}"]
+        page = pos[0] + 1 if pos else page
     n = max(1, min(page, len(files))) if files else 0
     out = {"page": n, "pages": len(files), "paragraphs": [], "flags": []}
     if not n:
         return out
+    out["number"] = int(files[n - 1].stem[1:])
     counts = _book_counts(self, d)
     text = files[n - 1].read_text(encoding="utf-8")
     for p in [p.strip() for p in text.split("\n\n") if p.strip()]:
@@ -544,7 +622,31 @@ def _compare(self, book_id: str, page: int):
         f["decision"] = review.get(f["id"])
     ip = d / "images" / f"{files[n - 1].stem}.png"
     out["image"] = _thumb(ip, 1100) if ip.exists() else None
+    page_json = _read_json(d / "json" / f"{files[n - 1].stem}.json", {})
+    blocks = page_json.get("blocks", [])
+    out["size"] = [page_json.get("width"), page_json.get("height")]
+    out["blocks"] = [{"rect": b["bbox_xyxy"], "label": b.get("label", "")} for b in blocks
+                     if b.get("bbox_xyxy")]
+    with_box = [b for b in blocks if b.get("bbox_xyxy")]
+    out["para_blocks"] = wordbox.match_paragraphs([p["text"] for p in out["paragraphs"]], with_box)
+    out["raw"] = not (d / "clean").exists()
     return out
+
+
+def _prefs_path() -> Path:
+    return library_root().parent / "prefs.json"
+
+
+def _prefs(self):
+    """UI preferences (the desktop window does not keep browser storage between runs)."""
+    return _read_json(_prefs_path(), {})
+
+
+def _set_pref(self, key: str, value):
+    p = _read_json(_prefs_path(), {})
+    p[key] = value
+    _write_json(_prefs_path(), p)
+    return p
 
 
 def _lexicon(self, limit: int = 200):
@@ -568,3 +670,5 @@ Api.spellcheck = _spellcheck
 Api.compare = _compare
 Api.lexicon = _lexicon
 Api.approve_word = _approve_word
+Api.prefs = _prefs
+Api.set_pref = _set_pref

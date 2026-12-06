@@ -1,5 +1,5 @@
 "use strict";
-/* Punarnava UI: vanilla JS, talks to the local backend through api(). */
+/* Punarnava UI: vanilla JS, no network beyond the local backend (api()). */
 
 const TOKEN = new URLSearchParams(location.search).get("t") || "";
 async function api(method, ...args) {
@@ -12,11 +12,47 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmt = n => n == null ? "–" : n >= 10000 ? (n / 1000).toFixed(1) + "k" : String(n);
+const clock = s => { s = Math.max(0, Math.round(s)); return s < 3600 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${Math.floor(s / 3600)}h ${Math.round(s % 3600 / 60)}m`; };
+const dur = s => !s ? "–" : s < 60 ? Math.round(s) + "s" : s < 3600 ? Math.round(s / 60) + " min" : (s / 3600).toFixed(1) + " h";
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600); }
+
+/* ---------- icons (drawn for Punarnava, stroke style) ---------- */
+const IC = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  book: '<path d="M4 5.5c2.6-1 5.4-1 8 .6 2.6-1.6 5.4-1.6 8-.6V19c-2.6-1-5.4-1-8 .6-2.6-1.6-5.4-1.6-8-.6z"/><path d="M12 6.1v13.5"/>',
+  folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2h7.2a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+  edit: '<path d="M4.5 19.5h4l10-10-4-4-10 10z"/><path d="M12.5 7.5l4 4"/>',
+  prev: '<path d="M14.5 6l-6 6 6 6"/>', next: '<path d="M9.5 6l6 6-6 6"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  undo: '<path d="M9 13.5L4.5 9 9 4.5"/><path d="M4.5 9H14a5.5 5.5 0 0 1 0 11h-3"/>',
+  skip: '<path d="M6 6.5l5.5 5.5L6 17.5M12.5 6.5l5.5 5.5-5.5 5.5"/>',
+  ignore: '<circle cx="12" cy="12" r="8"/><path d="M6.5 6.5l11 11"/>',
+  zoom: '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5M8 10.5h5M10.5 8v5"/>',
+  page: '<path d="M7 3.5h6.5l4 4v13H7z"/><path d="M13.5 3.5v4h4M9.5 12h5M9.5 15h5"/>',
+  help: '<circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.6a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.4M12 16.8v.1"/>',
+  play: '<path d="M8 5.5l10.5 6.5L8 18.5z"/>', stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>',
+  live: '<circle cx="12" cy="12" r="2.5"/><path d="M7.2 7.2a6.8 6.8 0 0 0 0 9.6M16.8 7.2a6.8 6.8 0 0 1 0 9.6M4.3 4.3a10.9 10.9 0 0 0 0 15.4M19.7 4.3a10.9 10.9 0 0 1 0 15.4"/>',
+  close: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+  sparkle: '<path d="M12 4v4M12 16v4M4 12h4M16 12h4M7 7l2 2M15 15l2 2M17 7l-2 2M9 15l-2 2"/>',
+};
+const ic = (n, cls = "") => `<svg class="ic ${cls}" viewBox="0 0 24 24" aria-hidden="true">${IC[n] || ""}</svg>`;
+function hydrateIcons(root = document) { $$("i[data-ic]", root).forEach(i => { i.outerHTML = ic(i.dataset.ic); }); }
+
+/* ---------- preferences: motion can be switched off (it never costs OCR time) ---------- */
+let prefs = { motion: true };
+const systemReduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const motion = () => prefs.motion !== false && !systemReduced;
+function applyPrefs() {
+  document.body.classList.toggle("calm", !motion());
+  $("#motionToggle").checked = motion();
+  $("#motionToggle").disabled = systemReduced;
+  if (systemReduced) $("#motionToggle").parentElement.title = "Windows asks apps to reduce motion";
+}
+$("#motionToggle").onchange = async e => { prefs.motion = e.target.checked; applyPrefs(); try { await api("set_pref", "motion", prefs.motion); } catch { /* kept for this session */ } };
 
 function countUp(el, to, ms = 900) {
   const from = +(el.dataset.v || 0); el.dataset.v = to;
-  if (from === to) { el.textContent = fmt(to); return; }
+  if (from === to || !motion()) { el.textContent = fmt(to); return; }
   const t0 = performance.now();
   const step = t => { const k = Math.min(1, (t - t0) / ms), e = 1 - Math.pow(1 - k, 3);
     el.textContent = fmt(Math.round(from + (to - from) * e)); if (k < 1) requestAnimationFrame(step); };
@@ -24,8 +60,9 @@ function countUp(el, to, ms = 900) {
 }
 function animateCounters(root = document) { $$("[data-count]", root).forEach(el => countUp(el, +el.dataset.count)); }
 function confetti() {
-  const colors = ["#9b2c1f", "#2f6b3a", "#c0482f", "#8a5a00", "#2d5a8a"];
-  for (let i = 0; i < 70; i++) {
+  if (!motion()) return;
+  const colors = ["#9b2c1f", "#2f6b3a", "#c0482f", "#8a5a00", "#5da24a", "#f4a9c0"];
+  for (let i = 0; i < 60; i++) {
     const c = document.createElement("i"); c.className = "confetti";
     c.style.left = Math.random() * 100 + "vw"; c.style.background = colors[i % colors.length];
     c.style.animationDuration = 1.6 + Math.random() * 1.8 + "s"; c.style.animationDelay = Math.random() * .4 + "s";
@@ -40,9 +77,10 @@ const REASONS = {
   unknown_rare: ["Not in dictionary", "#9a8f7d"],
 };
 const STATUS = { known: "In dictionary", inflected: "Known word + ending", book: "Frequent in this book", unknown: "Not found" };
+const FROM = { pdf: "the PDF's details", filename: "the file name", "title page": "the title page" };
 
 let state = { books: [], current: null, book: null, stats: null, tab: "overview", view: "book", job: null,
-  live: { page: 0, reading: 0, shown: 0 }, cmpPage: 1, cmp: null, pollTimer: null };
+  live: null, cmpPage: 1, cmp: null, pollTimer: null };
 
 /* ================= sidebar ================= */
 async function loadBooks() {
@@ -51,6 +89,7 @@ async function loadBooks() {
     const pct = progressPct(b);
     return `<div class="book-item ${b.id === state.current && state.view === "book" ? "active" : ""}" data-id="${b.id}">
       <div class="t">${esc(b.title)}</div>
+      ${b.author ? `<div class="a">${esc(b.author)}</div>` : ""}
       <div class="s">${b.busy ? '<span class="busy-dot"></span>' : ""}${b.pages} pages · ${stageLabel(b)}</div>
       <div class="mini-bar"><i style="width:${pct}%"></i></div></div>`;
   }).join("") || `<p class="muted small" style="padding:0 12px">No books yet. Add a scanned PDF to begin.</p>`;
@@ -74,28 +113,82 @@ function stageLabel(b) {
 
 $("#addBtn").onclick = () => addBookDialog();
 $("#dictBtn").onclick = () => openDictionary();
+
+/* ---------- title / author: guessed, always editable ---------- */
+function metaForm(bg, { title = "", author = "" } = {}) {
+  // Tracks which fields still hold our guess, so a guess never overwrites what the user typed.
+  const auto = { title: !title, author: !author };
+  $("#mTitle", bg).value = title; $("#mAuthor", bg).value = author;
+  $("#mTitle", bg).oninput = () => auto.title = false;
+  $("#mAuthor", bg).oninput = () => auto.author = false;
+  return function show(g, { overwrite = false } = {}) {
+    const hint = $("#mHint", bg);
+    if (!g || (!g.title && !g.author && !g.options.length)) { hint.innerHTML = `<span class="muted">No title found in the PDF or its file name. Type it in.</span>`; return; }
+    if ((auto.title || overwrite) && g.title) { $("#mTitle", bg).value = g.title; auto.title = true; }
+    if ((auto.author || overwrite) && g.author) { $("#mAuthor", bg).value = g.author; auto.author = true; }
+    const src = g.title_from && g.title_from === g.author_from ? `from ${FROM[g.title_from]}`
+      : [g.title_from && `title from ${FROM[g.title_from]}`, g.author_from && `author from ${FROM[g.author_from]}`].filter(Boolean).join(", ");
+    const cur = () => [$("#mTitle", bg).value, $("#mAuthor", bg).value].join("|");
+    const others = g.options.filter(o => [o.title, o.author].join("|") !== cur());
+    hint.innerHTML = `${src ? `<span>${ic("sparkle")} Filled in ${esc(src)}. Check and edit.</span>` : ""}
+      ${others.length ? `<div class="opts">${others.map((o, i) => `<button class="chip" data-o="${i}" title="Use this">${esc(o.title || "–")}${o.author ? ` · ${esc(o.author)}` : ""} <span class="muted">from ${esc(FROM[o.from] || o.from)}</span></button>`).join("")}</div>` : ""}`;
+    $$("[data-o]", hint).forEach(b => b.onclick = () => {
+      const o = others[+b.dataset.o];
+      if (o.title) $("#mTitle", bg).value = o.title;
+      $("#mAuthor", bg).value = o.author || "";
+      auto.title = auto.author = false; show(g);
+    });
+  };
+}
 function addBookDialog() {
   const bg = document.createElement("div"); bg.className = "modal-bg";
   bg.innerHTML = `<div class="modal"><h3>Add a scanned book</h3>
     <label>PDF file</label>
-    <div class="pathrow"><input id="mPath" placeholder="/path/to/book.pdf"><button id="mPick">Browse…</button></div>
+    <div class="pathrow"><input id="mPath" placeholder="C:\\Books\\కాళికాలయం - మధుబాబు.pdf"><button id="mPick">Browse…</button></div>
     <label>Title</label><input id="mTitle" class="te-in" placeholder="పుస్తకం పేరు">
     <label>Author</label><input id="mAuthor" class="te-in" placeholder="రచయిత">
+    <div class="meta-hint" id="mHint"><span class="muted">Pick a PDF: the title and author are filled in from the PDF's details or its file name.</span></div>
     <div class="actions"><button id="mCancel">Cancel</button><button class="primary" id="mOk">Add book</button></div></div>`;
   document.body.appendChild(bg);
+  const show = metaForm(bg);
+  const guess = async () => {
+    const p = $("#mPath", bg).value.trim(); if (!p) return;
+    $("#mHint", bg).innerHTML = `<span class="muted">Reading the PDF's details…</span>`;
+    try { show(await api("suggest_metadata", p)); } catch { $("#mHint", bg).innerHTML = `<span class="muted">That is not a PDF file this computer can open.</span>`; }
+  };
+  $("#mPath", bg).onchange = guess;
   $("#mCancel", bg).onclick = () => bg.remove();
-  $("#mPick", bg).onclick = async () => { const p = await api("pick_pdf"); if (p) $("#mPath", bg).value = p; else toast("Type or paste the PDF path"); };
+  $("#mPick", bg).onclick = async () => { const p = await api("pick_pdf"); if (p) { $("#mPath", bg).value = p; guess(); } else toast("Type or paste the PDF path"); };
   $("#mOk", bg).onclick = async () => {
     try { const b = await api("add_book", $("#mPath", bg).value, $("#mTitle", bg).value, $("#mAuthor", bg).value);
       bg.remove(); await loadBooks(); openBook(b.id); toast("Book added"); } catch (e) { toast(e.message); }
   };
+  bg.onkeydown = e => { if (e.key === "Escape") bg.remove(); };
   $("#mPath", bg).focus();
+}
+function editDialog() {
+  const b = state.book, bg = document.createElement("div"); bg.className = "modal-bg";
+  bg.innerHTML = `<div class="modal"><h3>Book details</h3>
+    <label>Title</label><input id="mTitle" class="te-in"><label>Author</label><input id="mAuthor" class="te-in">
+    <div class="meta-hint" id="mHint"><span class="muted">Looking for other suggestions…</span></div>
+    <div class="actions"><button id="eC">Cancel</button><button class="primary" id="eS">Save</button></div></div>`;
+  document.body.appendChild(bg);
+  const show = metaForm(bg, { title: b.title, author: b.author });
+  api("metadata_options", b.id).then(g => {
+    g.title_from = g.author_from = "";                 // current values stay; offer the rest
+    show(g);
+    if (!g.options.some(o => o.from === "title page")) $("#mHint", bg).insertAdjacentHTML("beforeend", `<div class="tiny muted" style="margin-top:6px">Once OCR has read the first pages, the title page is offered here too.</div>`);
+  }).catch(() => { $("#mHint", bg).innerHTML = ""; });
+  $("#eC", bg).onclick = () => bg.remove();
+  bg.onkeydown = e => { if (e.key === "Escape") bg.remove(); };
+  $("#eS", bg).onclick = async () => { await api("update_book", b.id, $("#mTitle", bg).value, $("#mAuthor", bg).value); bg.remove(); openBook(b.id); };
+  $("#mTitle", bg).focus();
 }
 
 /* ================= book ================= */
 async function openBook(id, tab) {
   state.view = "book";
-  if (state.current !== id) { state.live = { page: 0, reading: 0, shown: 0 }; state.cmpPage = 1; if (!tab) state.tab = "overview"; }
+  if (state.current !== id) { state.live = null; state.cmpPage = 1; if (!tab) state.tab = "overview"; }
   state.current = id;
   if (tab) state.tab = tab;
   [state.book, state.stats] = await Promise.all([api("book", id), api("stats", id)]);
@@ -106,17 +199,23 @@ async function openBook(id, tab) {
 
 function renderBook(enter) {
   const b = state.book;
-  if (!b) { $("#main").innerHTML = `<div class="empty view-enter"><div class="big">పునర్నవ</div><p>Add a scanned PDF to begin.</p></div>`; return; }
-  const tabs = [["overview", "Overview"], ["live", "Live OCR"], ["compare", "Read & compare"]];
+  if (!b) {
+    $("#main").innerHTML = `<div class="empty view-enter"><img src="/icon.svg" width="96" height="96" alt=""><div class="big">పునర్నవ</div>
+      <p>Old Telugu books, made new again.</p><p class="small muted">Add a scanned PDF to begin. Everything runs on this computer.</p>
+      <button class="primary" onclick="addBookDialog()">${ic("plus")} Add a scanned book</button></div>`;
+    return;
+  }
+  const tabs = [["overview", "Overview"], ["live", "Live reading"], ["compare", "Read & compare"]];
   $("#main").innerHTML = `<div class="${enter ? "view-enter" : ""}">
-    <div class="head"><div class="grow"><h2>${esc(b.title)}</h2><div class="by">${esc(b.author)}</div></div>
-      <div class="row"><button class="ghost" id="editBtn">✎ Details</button><button class="ghost" data-open="">📂 Folder</button>
+    <div class="head"><div class="grow"><h2>${esc(b.title)}</h2><div class="by">${b.author ? esc(b.author) : `<a href="#" id="addAuthor" class="small">+ add author</a>`}</div></div>
+      <div class="row"><button class="ghost" id="editBtn">${ic("edit")} Details</button><button class="ghost" data-open="">${ic("folder")} Folder</button>
       <button class="primary" id="reviewTop" ${!b.flagged ? "disabled" : ""}>Review${b.flags_open ? ` · ${b.flags_open}` : ""}</button></div></div>
     <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${state.tab === k ? "on" : ""}" data-tab="${k}">${l}${k === "live" && isRunning("ocr") ? ' <span class="busy-dot"></span>' : ""}</button>`).join("")}</div>
     <div id="tabBody"></div></div>`;
   $$("[data-tab]").forEach(el => el.onclick = () => { state.tab = el.dataset.tab; renderBook(); });
   $$("[data-open]").forEach(el => el.onclick = () => api("open_path", b.id, el.dataset.open).catch(e => toast(e.message)));
   $("#editBtn").onclick = editDialog;
+  $("#addAuthor") && ($("#addAuthor").onclick = e => { e.preventDefault(); editDialog(); });
   $("#reviewTop").onclick = () => openReview();
   ({ overview: renderOverview, live: renderLive, compare: renderCompare })[state.tab]();
 }
@@ -145,15 +244,15 @@ function steps(b) {
   ];
 }
 function nextStep(b) {
-  if (isRunning()) return ["⏳", `Working: ${state.job.kind}`, state.job.message || "…"];
-  if (!b.ocr_done) return ["1", "Start by reading the scans", "Try “Test 5” first to measure speed on your laptop, then run the whole book overnight."];
-  if (b.ocr_done < b.pages) return ["1", `Continue OCR (${b.pages - b.ocr_done} pages left)`, "Runs can stop and resume anytime."];
+  if (isRunning()) return [ic("live"), `Working: ${state.job.kind}`, state.job.message || "…"];
+  if (!b.ocr_done) return ["1", "Start by reading the scans", "Try “Test 5” first to measure speed on this laptop, then run the whole book overnight."];
+  if (b.ocr_done < b.pages) return ["1", `Continue reading (${b.pages - b.ocr_done} pages left)`, "Runs can stop and resume any time."];
   if (!b.cleaned) return ["2", "Auto-clean the text", "Removes page numbers, running headers and stamps; joins broken lines."];
   if (!b.flagged) return ["3", "Check against the dictionary", "Finds likely OCR errors. It never changes text on its own."];
   if (b.flags_open) return ["4", `Review ${b.flags_open} words`, b.high_open ? `${b.high_open} high-priority first: these are almost certainly errors.` : "Only low-priority words left."];
   if (!b.approved) return ["5", "Finish the book", "Teaches your lexicon every word you've checked."];
   if (!(b.epub || b.pdf)) return ["6", "Publish", "Make the EPUB and print-ready PDF."];
-  return ["✓", "This book is done", "Open the PDF or EPUB, or add the next book."];
+  return [ic("check"), "This book is done", "Open the PDF or EPUB, or add the next book."];
 }
 
 function renderOverview() {
@@ -164,7 +263,7 @@ function renderOverview() {
   const lastDone = ss.reduce((a, x, i) => x.s === "done" ? i : a, -1);
   const act = ss.findIndex(x => x.s === "active");
   const fill = Math.max(0, (Math.max(lastDone, act) + (act >= 0 ? 0.5 : 0)) / 5 * 100);
-  const [ic, title, sub] = nextStep(b);
+  const [icn, title, sub] = nextStep(b);
   $("#tabBody").innerHTML = `
     <div class="stats">
       ${[["Pages", b.pages], ["Aksharas", s.aksharas], ["Words", s.words], ["Unique words", s.unique],
@@ -174,12 +273,12 @@ function renderOverview() {
     <div class="pipe">
       <div class="nodes"><div class="track"><i id="trackFill"></i></div>
         ${ss.map((x, i) => `<div class="node ${x.s}">
-          <div class="dot">${x.s === "done" ? "✓" : x.s === "active" ? '<div class="spin"></div>' : i + 1}</div>
+          <div class="dot">${x.s === "done" ? ic("check") : x.s === "active" ? '<div class="spin"></div>' : i + 1}</div>
           <h4>${x.t}</h4><div class="ns">${x.d}</div>
           <div class="nb">${x.btn.map(([l, k, ok], j) => `<button ${x.s === "ready" && j === 0 && ok ? 'class="primary"' : ""} data-act="${k}" ${!ok || (isRunning() && !k.startsWith("open")) ? "disabled" : ""}>${l}</button>`).join("")}</div>
         </div>`).join("")}
       </div>
-      <div class="next"><div class="ic">${ic}</div><div class="grow"><b>${esc(title)}</b><span class="small muted">${esc(sub)}</span></div></div>
+      <div class="next"><div class="ic-round">${icn}</div><div class="grow"><b>${esc(title)}</b><span class="small muted">${esc(sub)}</span></div></div>
       <div id="jobbar" class="jobbar"></div>
     </div>
     <div class="grid2">
@@ -230,7 +329,7 @@ function sparkline(vals, w, h) {
   const pts = vals.map((v, i) => [i * step, h - (v / max) * (h - 6) - 3]);
   const d = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(" ");
   return `<svg class="spark" width="100%" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" height="${h}">
-    <defs><linearGradient id="sg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#9b2c1f" stop-opacity=".25"/><stop offset="1" stop-color="#9b2c1f" stop-opacity="0"/></linearGradient></defs>
+    <defs><linearGradient id="sg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#9b2c1f" stop-opacity=".22"/><stop offset="1" stop-color="#9b2c1f" stop-opacity="0"/></linearGradient></defs>
     <path class="area" d="${d} L ${w} ${h} L 0 ${h} Z"/><path class="line draw" d="${d}"/></svg>`;
 }
 function dictSources(d) {
@@ -257,123 +356,205 @@ async function act2(k) {
 }
 async function poll() {
   clearTimeout(state.pollTimer);
+  // A hidden window does not need updates: check rarely, so the OCR gets the CPU.
+  if (document.hidden && state.job?.running) { state.pollTimer = setTimeout(poll, 5000); return; }
   state.job = await api("job_status");
   if (state.view === "book" && state.book) {
     if (state.tab === "live") await refreshLive();
     else if (state.tab === "overview") renderJobBar();
   }
-  if (state.job.running) state.pollTimer = setTimeout(poll, state.tab === "live" ? 1200 : 900);
+  if (state.job.running) state.pollTimer = setTimeout(poll, state.job.kind === "ocr" ? 2000 : 900);
   else if (state.current) {
     const kind = state.job.kind;
     [state.book, state.stats] = await Promise.all([api("book", state.current), api("stats", state.current)]);
     loadBooks();
     if (state.view === "book") renderBook();
-    if (!state.job.error && kind) toast(`${kind === "ocr" ? "OCR" : kind[0].toUpperCase() + kind.slice(1)} finished`);
+    if (!state.job.error && kind) toast(`${kind === "ocr" ? "Reading" : kind[0].toUpperCase() + kind.slice(1)} finished`);
     if (kind === "publish" && !state.job.error) confetti();
   }
 }
+document.addEventListener("visibilitychange", () => { if (!document.hidden && state.job?.running) poll(); });
 function renderJobBar() {
   const el = $("#jobbar"), j = state.job;
   if (!el) return;
   if (!j || j.book !== state.current || (!j.running && !j.error)) { el.innerHTML = ""; return; }
   const pct = j.total ? Math.round(100 * j.done / j.total) : null;
   el.innerHTML = `<div class="row small"><b>${j.running ? "Working" : "Failed"}: ${esc(j.kind)}</b><span class="muted grow">${esc(j.message)}</span>
-    ${j.running ? `<button class="ghost" id="stopBtn">Stop</button>` : ""}</div>
+    ${j.running ? `<button class="ghost" id="stopBtn">${ic("stop")} Stop</button>` : ""}</div>
     ${j.running ? (pct == null || pct === 0 ? `<div class="indet"><i></i></div>` : `<div class="mini-bar" style="height:5px"><i style="width:${pct}%"></i></div>`) : ""}
     ${j.error ? `<div class="err">${esc(j.error)}</div><pre class="ticker">${esc(j.log.join("\n"))}</pre>` : ""}`;
   const sb = $("#stopBtn"); if (sb) sb.onclick = () => api("stop_job").then(() => toast("Stopping after this page…"));
 }
 
-/* ---------- live OCR ---------- */
+/* ---------- a scan beside its text, kept in sync (live view + read & compare) ---------- */
+const boxStyle = (r, size) => `left:${100 * r[0] / size[0]}%;top:${100 * r[1] / size[1]}%;width:${100 * (r[2] - r[0]) / size[0]}%;height:${100 * (r[3] - r[1]) / size[1]}%`;
+
+function renderPair(scanEl, textEl, C, { reveal = false, onWord = null, marks = null } = {}) {
+  const size = C.size && C.size[0] ? C.size : null;
+  const owner = {};                                   // block index -> paragraph index
+  (C.para_blocks || []).forEach((bl, i) => bl.forEach(k => owner[k] = i));
+  const animate = reveal && motion();
+  scanEl.innerHTML = C.image ? `<div class="sv">
+      <img src="${C.image}" alt="Scan of page ${C.number || C.page}">
+      ${size ? (C.blocks || []).map((b, k) => owner[k] == null ? "" :
+        `<div class="blk ${animate ? "flash" : ""}" data-p="${owner[k]}" style="${boxStyle(b.rect, size)};${animate ? `animation-delay:${owner[k] * 160}ms` : ""}"></div>`).join("") : ""}
+      <div class="sv-box" hidden></div></div>` : `<div class="none">No scan image for this page</div>`;
+  textEl.innerHTML = C.paragraphs.map((p, i) => {
+    const head = /^#+ /.test(p.text);                // Markdown heading: show it as a heading
+    const html = wordsHtml(p.text, p.tokens, (marks || {})[i] || {}).replace(/^#+ /, m => `<span class="md">${m}</span>`);
+    return `<p data-p="${i}" class="${head ? "h " : ""}${animate ? "rise" : ""}" style="${animate ? `animation-delay:${i * 160}ms` : ""}">${html}</p>`;
+  }).join("")
+    || `<p class="muted">This page has no text (a picture, or blank).</p>`;
+  const link = (i, on) => { $$(`[data-p="${i}"]`, scanEl).forEach(x => x.classList.toggle("on", on)); $(`p[data-p="${i}"]`, textEl)?.classList.toggle("on", on); };
+  $$("p[data-p]", textEl).forEach(p => { p.onmouseenter = () => link(p.dataset.p, true); p.onmouseleave = () => link(p.dataset.p, false); });
+  $$(".blk", scanEl).forEach(b => {
+    b.onmouseenter = () => link(b.dataset.p, true); b.onmouseleave = () => link(b.dataset.p, false);
+    b.onclick = () => $(`p[data-p="${b.dataset.p}"]`, textEl)?.scrollIntoView({ block: "nearest", behavior: motion() ? "smooth" : "auto" });
+  });
+  $$(".w", textEl).forEach(w => w.onclick = async () => {
+    $$(".w.sel", textEl).forEach(x => x.classList.remove("sel")); w.classList.add("sel");
+    const para = +w.closest("p").dataset.p;
+    onWord && onWord(w.dataset.w);
+    if (!size) return;
+    try {
+      const r = await api("word_box", state.current, C.number || C.page, para, +w.dataset.s, w.dataset.w, true);
+      const box = $(".sv-box", scanEl);
+      if (r && r.box && r.page === (C.number || C.page) && box) {
+        box.hidden = false; box.className = "sv-box" + (r.exact ? "" : " approx");
+        box.style.cssText = boxStyle(pad(r.box, 5), size);
+        box.scrollIntoView({ block: "nearest", behavior: motion() ? "smooth" : "auto" });
+      }
+    } catch { /* no box: fine */ }
+  });
+}
+const pad = (b, p) => [b[0] - p, b[1] - p, b[2] + p, b[3] + p];
+
+/* ---------- live reading ---------- */
 function renderLive() {
+  state.live = state.live || { follow: true, shown: 0, latest: 0, reading: 0, readingImg: null, since: null, offset: 0, avg: 0 };
   $("#tabBody").innerHTML = `
-    <div class="panel" style="margin-top:16px"><div class="live-top">
-      <div class="ring"><svg width="132" height="132"><circle cx="66" cy="66" r="56" fill="none" stroke="var(--paper-2)" stroke-width="11"/>
-        <circle id="ringArc" cx="66" cy="66" r="56" fill="none" stroke="var(--accent)" stroke-width="11" stroke-linecap="round" stroke-dasharray="351.9" stroke-dashoffset="351.9"/></svg>
-        <div class="c"><div><b id="ringPct">0%</b><br><span id="ringSub">pages read</span></div></div></div>
-      <div><div class="live-stats">
-        <div class="stat"><div class="v" id="lsPages">0</div><div class="l">pages done</div></div>
-        <div class="stat"><div class="v" id="lsSpeed">–</div><div class="l">seconds / page</div></div>
-        <div class="stat"><div class="v" id="lsEta">–</div><div class="l">time left</div></div>
+    <div class="panel live-head">
+      <div class="ring"><svg width="104" height="104" viewBox="0 0 132 132"><circle cx="66" cy="66" r="56" fill="none" stroke="var(--paper-2)" stroke-width="11"/>
+        <circle id="ringArc" cx="66" cy="66" r="56" fill="none" stroke="var(--accent)" stroke-width="11" stroke-linecap="round" stroke-dasharray="351.9" stroke-dashoffset="351.9" transform="rotate(-90 66 66)"/></svg>
+        <div class="c"><div><b id="ringPct">0%</b><br><span>of the book</span></div></div></div>
+      <div class="live-stats">
+        <div class="stat"><div class="v" id="lsPages">0</div><div class="l">pages read</div></div>
+        <div class="stat"><div class="v" id="lsSpeed">–</div><div class="l">per page (recent)</div></div>
+        <div class="stat"><div class="v" id="lsEta">–</div><div class="l">left for the book</div></div>
         <div class="stat accent"><div class="v" id="lsAks">0</div><div class="l">aksharas read</div></div></div>
-        <div class="row" style="margin-top:12px">${liveButtons()}</div></div></div>
-      <div class="small muted" style="margin-top:14px">Pages: green is fast, amber is slow. Click a page to open it.</div>
+      <div class="nowbox" id="now"></div>
+    </div>
+    <div class="panel" style="margin-top:12px">
+      <div class="row"><h3 style="margin:0">Pages</h3><span class="small muted grow">Colour shows speed: green fast, amber slow. Click a read page to see it below.</span><div class="row" id="liveBtns">${liveButtons()}</div></div>
       <div class="pages-grid" id="pgrid"></div>
-      <div id="spark" style="margin-top:10px"></div>
     </div>
-    <div class="live-grid">
-      <div class="panel"><h3>Current scan <span class="pill" id="scanTag">–</span></h3><div class="scanbox" id="scanbox"><div class="skeleton" style="width:100%;height:380px"></div></div></div>
-      <div class="panel"><h3>Text appearing <span class="pill blue" id="txtTag">–</span></h3><div class="emerge" id="emerge"><span class="muted small">Start OCR to watch the text appear here, page by page.</span></div></div>
+    <div class="pair-nav">
+      <button id="lvPrev" title="Previous read page">${ic("prev")}</button>
+      <div class="grow"><b id="lvTitle">Scan and text</b> <span class="small muted" id="lvSub"></span></div>
+      <label class="switch" title="Jump to each page as soon as it is read"><input type="checkbox" id="lvFollow"><span></span> Follow live</label>
+      <button id="lvNext" title="Next read page">${ic("next")}</button>
     </div>
-    <div class="panel" style="margin-top:14px"><h3>Log</h3><pre class="ticker" id="ticker"></pre></div>`;
+    <div class="pair">
+      <div class="scan" id="lvScan"><div class="none">The scan of each page appears here as soon as it is read.</div></div>
+      <div class="text plain" id="lvText"><p class="muted">Its text appears here, beside it. Hover a paragraph to see where it is on the scan.</p></div>
+    </div>
+    <details class="logbox"><summary>Log</summary><pre class="ticker" id="ticker"></pre></details>`;
   $$("[data-act]").forEach(el => el.onclick = () => act2(el.dataset.act));
   const sb = $("#stopLive"); if (sb) sb.onclick = () => api("stop_job").then(() => toast("Stopping after this page…"));
-  state.live = { page: 0, reading: 0, shown: 0 }; refreshLive();
+  $("#lvFollow").checked = state.live.follow;
+  $("#lvFollow").onchange = e => { state.live.follow = e.target.checked; if (state.live.follow && state.live.latest) showLivePage(state.live.latest, false); };
+  const step = dir => {
+    const done = state.live.done || [], i = done.indexOf(state.live.shown);
+    const p = done[Math.max(0, Math.min(done.length - 1, (i < 0 ? done.length : i) + dir))];
+    if (p) { state.live.follow = false; $("#lvFollow").checked = false; showLivePage(p, false); }
+  };
+  $("#lvPrev").onclick = () => step(-1); $("#lvNext").onclick = () => step(1);
+  state.live.shown = 0;
+  refreshLive();
 }
 function liveButtons() {
   const b = state.book;
-  if (isRunning("ocr")) return `<span class="pill high"><span class="busy-dot"></span> reading…</span><button id="stopLive">Stop after this page</button>`;
-  if (b.ocr_done >= b.pages && b.pages) return `<span class="pill ok">✓ All ${b.pages} pages read</span><button data-act="autofix" class="primary" ${b.cleaned ? "disabled" : ""}>Next: auto-clean</button>`;
-  return `<button class="primary" data-act="ocr">${b.ocr_done ? "Continue OCR" : "Start OCR"}</button><button data-act="ocr-test">Test 5 pages</button>`;
+  if (isRunning("ocr")) return `<button id="stopLive">${ic("stop")} Stop after this page</button>`;
+  if (b.ocr_done >= b.pages && b.pages) return `<span class="pill ok">${ic("check")} All ${b.pages} pages read</span><button data-act="autofix" class="primary" ${b.cleaned ? "disabled" : ""}>Next: auto-clean</button>`;
+  return `<button class="primary" data-act="ocr">${ic("play")} ${b.ocr_done ? "Continue reading" : "Start reading"}</button><button data-act="ocr-test">Test 5 pages</button>`;
 }
 async function refreshLive() {
   if (!$("#pgrid")) return;
-  const L = await api("live", state.current, state.live.page, state.live.reading);
+  const S = state.live;
+  const L = await api("live", state.current, S.latest, S.reading);
+  if (!$("#pgrid")) return;
   const running = L.job.running && L.job.book === state.current && L.job.kind === "ocr";
   const pct = L.pages ? Math.round(100 * L.done.length / L.pages) : 0;
   $("#ringArc").style.strokeDashoffset = 351.9 * (1 - pct / 100);
   $("#ringPct").textContent = pct + "%";
   countUp($("#lsPages"), L.done.length, 500);
   const secs = L.timing.map(t => t.seconds);
-  const avg = secs.length ? secs.slice(-20).reduce((a, x) => a + x, 0) / Math.min(20, secs.length) : 0;
-  $("#lsSpeed").textContent = avg ? avg.toFixed(1) : "–";
-  const left = (L.pages - L.done.length) * avg;
-  $("#lsEta").textContent = !avg ? "–" : left < 60 ? Math.round(left) + "s" : left < 3600 ? Math.round(left / 60) + " min" : (left / 3600).toFixed(1) + " h";
+  const recent = secs.slice(-10).sort((a, b) => a - b);
+  S.avg = recent.length ? recent[Math.floor(recent.length / 2)] : 0;           // median: one odd page doesn't skew it
+  $("#lsSpeed").textContent = S.avg ? dur(S.avg) : "–";
+  $("#lsEta").textContent = S.avg ? dur((L.pages - L.done.length) * S.avg) : "–";
   countUp($("#lsAks"), L.aksharas, 700);
   // page grid
   const sp = Object.fromEntries(L.timing.map(t => [t.page, t.seconds]));
   const med = secs.length ? [...secs].sort((a, b) => a - b)[Math.floor(secs.length / 2)] : 1;
   const done = new Set(L.done), grid = $("#pgrid");
-  const nextPage = running ? [...Array(L.pages).keys()].map(i => i + 1).find(p => !done.has(p)) : null;
+  S.done = L.done;
   if (grid.children.length !== L.pages) grid.innerHTML = Array.from({ length: L.pages }, (_, i) => `<div class="pg" data-p="${i + 1}"></div>`).join("");
   $$(".pg", grid).forEach(el => {
     const p = +el.dataset.p, s = sp[p];
-    const cls = done.has(p) ? "pg done" : p === nextPage ? "pg now" : "pg";
+    const cls = ["pg", done.has(p) ? "done" : "", running && p === L.reading ? "now" : "", p === S.shown ? "shown" : ""].join(" ").trim();
     if (el.className !== cls) el.className = cls;
-    if (done.has(p)) { const r = Math.min(2, (s || med) / med); el.style.setProperty("--c", `hsl(${Math.round(130 - 95 * (r - .5) / 1.5)} 42% 42%)`); }
-    el.title = `Page ${p}${s ? ` · ${s}s` : ""}`;
-    el.onclick = () => { if (done.has(p)) { state.tab = "compare"; state.cmpPage = p; renderBook(); } };
+    if (done.has(p)) { const r = Math.min(2, (s || med) / med); el.style.setProperty("--c", `hsl(${Math.round(130 - 95 * (r - .5) / 1.5)} 40% 42%)`); }
+    el.title = `Page ${p}${s ? ` · ${dur(s)}` : done.has(p) ? "" : running && p === L.reading ? " · being read" : " · not read yet"}`;
+    el.onclick = () => { if (done.has(p)) { S.follow = false; $("#lvFollow").checked = false; showLivePage(p, false); } };
   });
-  if (secs.length > 1) $("#spark").innerHTML = sparkline(secs, 900, 60);
-  // text panel: the last finished page, typed out when it is new
-  if (L.latest_text !== undefined && L.latest && L.latest !== state.live.page) {
-    state.live.page = L.latest;
-    $("#txtTag").textContent = `page ${L.latest}`;
-    typewrite($("#emerge"), L.latest_text.replace(/^#+\s*/gm, ""));
-  }
-  // scan panel: the page being read (with the laser), else the last finished page
-  const readingNow = running && L.reading;
-  if (readingNow && L.reading_image) {
-    state.live.reading = L.reading;
-    $("#scanTag").textContent = `reading page ${L.reading}`;
-    $("#scanbox").innerHTML = `<img src="${L.reading_image}" alt="scan"><span class="tag">reading page ${L.reading}…</span><div class="laser"></div>`;
-    if (!state.live.page) $("#emerge").innerHTML = `<div class="skeleton" style="height:14px;width:92%;margin:6px 0"></div><div class="skeleton" style="height:14px;width:85%;margin:12px 0"></div><div class="skeleton" style="height:14px;width:88%;margin:12px 0"></div><p class="small muted">The first page is being read…</p>`;
-  } else if (!readingNow && L.latest_image && state.live.shown !== L.latest) {
-    state.live.shown = L.latest;
-    $("#scanTag").textContent = `page ${L.latest}`;
-    $("#scanbox").innerHTML = `<img src="${L.latest_image}" alt="scan"><span class="tag">page ${L.latest}</span>`;
-  } else if (!readingNow) { $("#scanbox .laser")?.remove(); }
-  $("#ticker").textContent = (L.job.book === state.current ? L.job.log : []).slice(-12).join("\n");
+  // the page being read right now
+  if (running && L.reading) {
+    if (L.reading !== S.reading) { S.reading = L.reading; S.readingImg = L.reading_image || null; }
+    S.since = L.reading_since; S.offset = L.now ? L.now - Date.now() / 1000 : 0;
+  } else { S.reading = 0; S.since = null; }
+  renderNow(running);
+  // the scan and text below always belong to the same page
+  if (L.latest) S.latest = L.latest;
+  if (!S.shown && L.done.length) showLivePage(S.latest || L.done[L.done.length - 1], false);
+  else if (S.follow && S.latest && S.latest !== S.shown) showLivePage(S.latest, true);
+  $("#ticker").textContent = (L.job.book === state.current ? L.job.log : []).slice(-14).join("\n");
   $("#ticker").scrollTop = 1e6;
-  if (!running && state.job?.running === false && $("#stopLive")) renderLive();
+  $("#liveBtns").innerHTML = liveButtons();
+  $$("#liveBtns [data-act]").forEach(el => el.onclick = () => act2(el.dataset.act));
+  const sb = $("#stopLive"); if (sb) sb.onclick = () => api("stop_job").then(() => toast("Stopping after this page…"));
 }
-function typewrite(el, text) {
-  cancelAnimationFrame(el._raf);
-  let i = 0; const per = Math.max(3, Math.round(text.length / 90));
-  const step = () => { i = Math.min(text.length, i + per);
-    el.innerHTML = esc(text.slice(0, i)) + (i < text.length ? '<span class="cursor"></span>' : "");
-    el.scrollTop = el.scrollHeight; if (i < text.length) el._raf = requestAnimationFrame(step); };
-  step();
+function renderNow(running) {
+  const S = state.live, el = $("#now");
+  if (!el) return;
+  clearInterval(S.tick);
+  if (!running || !S.reading) {
+    const b = state.book;
+    el.innerHTML = `<div class="now-idle">${b.ocr_done >= b.pages && b.pages ? `${ic("check")} Every page is read.` : `Not reading right now.${b.ocr_done ? " Continue any time: finished pages are kept." : ""}`}</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="now-card">
+      <div class="now-thumb">${S.readingImg ? `<img src="${S.readingImg}" alt="">` : ""}<div class="sweep"></div></div>
+      <div class="grow"><div class="small muted">Reading now</div><div class="now-p">Page ${S.reading}</div>
+        <div class="now-bar"><i id="nowBar"></i></div><div class="tiny muted" id="nowTxt"></div></div></div>`;
+  const tick = () => {
+    if (!$("#nowBar")) return clearInterval(S.tick);
+    const el2 = S.since ? Date.now() / 1000 + S.offset - S.since : 0;
+    const k = S.avg ? Math.min(0.97, el2 / S.avg) : 0;
+    $("#nowBar").style.width = (S.avg ? 100 * k : 8) + "%";
+    $("#nowTxt").textContent = !S.avg ? `${clock(el2)} so far` : el2 < S.avg
+      ? `${clock(el2)} so far · about ${dur(S.avg - el2)} left (estimate)` : `${clock(el2)} so far · longer than usual: a dense page`;
+  };
+  tick(); S.tick = setInterval(tick, 1000);
+}
+async function showLivePage(p, reveal) {
+  const S = state.live; S.shown = p;
+  $$("#pgrid .pg.shown").forEach(x => x.classList.remove("shown")); $(`#pgrid .pg[data-p="${p}"]`)?.classList.add("shown");
+  const C = await api("compare", state.current, p, true);
+  if (!$("#lvScan") || S.shown !== p) return;
+  $("#lvTitle").textContent = `Page ${C.number || p}`;
+  $("#lvSub").textContent = [C.raw ? "raw OCR text, before auto-clean" : "cleaned text", S.follow && p === S.latest ? "just read" : ""].filter(Boolean).join(" · ");
+  renderPair($("#lvScan"), $("#lvText"), C, { reveal });
 }
 
 /* ---------- words + dictionary card ---------- */
@@ -382,8 +563,9 @@ function wordsHtml(text, tokens, marks = {}, range = null) {
   if (range) {
     const inR = t => t.start >= range.start && t.end <= range.end;
     return wordsHtml(text.slice(0, range.start), tokens.filter(t => t.end <= range.start), marks)
-      + `<span class="w ${range.cls}" data-w="${esc(text.slice(range.start, range.end))}">${esc(text.slice(range.start, range.end))}</span>`
-      + wordsHtml(text.slice(range.end), tokens.filter(t => t.start >= range.end && !inR(t)).map(t => ({ ...t, start: t.start - range.end, end: t.end - range.end })), {});
+      + `<span class="w ${range.cls}" data-w="${esc(text.slice(range.start, range.end))}" data-s="${range.start}">${esc(text.slice(range.start, range.end))}</span>`
+      + wordsHtml(text.slice(range.end), tokens.filter(t => t.start >= range.end && !inR(t)).map(t => ({ ...t, start: t.start - range.end, end: t.end - range.end })), {})
+        .replace(/data-s="(\d+)"/g, (_, n) => `data-s="${+n + range.end}"`);
   }
   let out = "", pos = 0;
   for (const t of tokens) {
@@ -404,7 +586,7 @@ function dictCard(L, { compareTo, onUse } = {}) {
     ${L.correction ? `<div class="sec"><h5>You fixed this before</h5><span class="pill high te">${esc(L.word)} → ${esc(L.correction)}</span></div>` : ""}
     <div class="sec"><h5>Nearest dictionary words</h5>${L.nearest.length ? `<div class="near">${L.nearest.map(n => `<button data-use="${esc(n)}" title="${onUse ? "Use this" : "Look up"}">${esc(n)}</button>`).join("")}</div>` : `<span class="small muted">none within one akshara</span>`}</div>
     <div class="sec"><h5>Meaning</h5>${L.meanings.length ? L.meanings.map(m => `<div class="mean"><b>${esc(m.dict)}</b>${esc(m.text)}</div>`).join("") : `<span class="small muted">No meanings dictionary loaded.</span>`}</div>
-    <div class="sec row"><button id="dApprove" ${L.status === "known" ? "disabled" : ""}>＋ Add to my lexicon</button></div>
+    <div class="sec row"><button id="dApprove" ${L.status === "known" ? "disabled" : ""}>${ic("plus")} Add to my lexicon</button></div>
   </div>`;
 }
 function bindDict(root, L, { onUse } = {}) {
@@ -421,11 +603,11 @@ async function showLookup(root, word, opts = {}) {
 /* ---------- read & compare ---------- */
 async function renderCompare() {
   const b = state.book;
-  $("#tabBody").innerHTML = `<div class="cmp-nav"><button id="cPrev">←</button>
+  $("#tabBody").innerHTML = `<div class="cmp-nav"><button id="cPrev">${ic("prev")}</button>
     <span class="small">Page <b id="cNum">${state.cmpPage}</b> / <span id="cTot">…</span></span>
-    <input type="range" id="cRange" min="1" max="${Math.max(1, b.ocr_done)}" value="${state.cmpPage}"><button id="cNext">→</button></div>
+    <input type="range" id="cRange" min="1" max="${Math.max(1, b.ocr_done)}" value="${state.cmpPage}"><button id="cNext">${ic("next")}</button></div>
     <div class="lg"><span><span class="w unknown">ఉదా</span> not in dictionary</span><span><span class="w inflected">ఉదా</span> known + ending</span>
-      <span><span class="w flag-high">ఉదా</span> flagged high</span><span><span class="w flag-low">ఉదా</span> flagged low</span><span><span class="w fixed">ఉదా</span> fixed</span><span>· click any word to look it up</span></div>
+      <span><span class="w flag-high">ఉదా</span> flagged high</span><span><span class="w flag-low">ఉదా</span> flagged low</span><span><span class="w fixed">ఉదా</span> fixed</span><span>· click a word: it is outlined on the scan and looked up</span></div>
     <div class="cmp" style="margin-top:12px"><div class="scan" id="cScan"><div class="skeleton" style="height:520px"></div></div>
       <div class="text" id="cText"><div class="skeleton" style="height:300px"></div></div>
       <div id="cDict"><div class="dict"><p class="small muted">Click a word in the text to see its dictionary check.</p></div></div></div>`;
@@ -436,16 +618,13 @@ async function renderCompare() {
   loadCompare();
 }
 async function loadCompare() {
-  if (!state.book.ocr_done) { $("#cText").innerHTML = `<p class="muted">Nothing read yet. Run OCR first.</p>`; $("#cScan").innerHTML = ""; return; }
+  if (!state.book.ocr_done) { $("#cText").innerHTML = `<p class="muted">Nothing read yet. Start reading first.</p>`; $("#cScan").innerHTML = ""; return; }
   const C = await api("compare", state.current, state.cmpPage);
   state.cmp = C;
-  $("#cNum").textContent = C.page; $("#cTot").textContent = C.pages; $("#cRange").max = C.pages; $("#cRange").value = C.page;
-  $("#cScan").innerHTML = C.image ? `<img src="${C.image}" alt="scan">` : `<div class="none">No scan image</div>`;
-  $("#cScan img")?.addEventListener("click", () => $("#cScan").classList.toggle("zoom"));
+  $("#cNum").textContent = C.number || C.page; $("#cTot").textContent = C.pages; $("#cRange").max = C.pages; $("#cRange").value = C.page;
   const byPara = {};
   C.flags.forEach(f => { (byPara[f.para] ||= {})[f.start] = f.decision ? "fixed" : f.priority === "high" ? "flag-high" : "flag-low"; });
-  $("#cText").innerHTML = C.paragraphs.map((p, i) => `<p class="view-enter" style="animation-delay:${i * 50}ms">${wordsHtml(p.text, p.tokens, byPara[i] || {})}</p>`).join("") || `<p class="muted">Empty page</p>`;
-  $$("#cText .w").forEach(w => w.onclick = () => { $$("#cText .w.sel").forEach(x => x.classList.remove("sel")); w.classList.add("sel"); showLookup($("#cDict"), w.dataset.w); });
+  renderPair($("#cScan"), $("#cText"), C, { marks: byPara, onWord: w => showLookup($("#cDict"), w) });
 }
 
 /* ---------- dictionary view ---------- */
@@ -469,43 +648,41 @@ async function openDictionary() {
   $("#dq").focus();
 }
 
-function editDialog() {
-  const b = state.book, bg = document.createElement("div"); bg.className = "modal-bg";
-  bg.innerHTML = `<div class="modal"><h3>Book details</h3>
-    <label>Title</label><input id="eT" class="te-in" value="${esc(b.title)}"><label>Author</label><input id="eA" class="te-in" value="${esc(b.author)}">
-    <div class="actions"><button id="eC">Cancel</button><button class="primary" id="eS">Save</button></div></div>`;
-  document.body.appendChild(bg);
-  $("#eC", bg).onclick = () => bg.remove();
-  $("#eS", bg).onclick = async () => { await api("update_book", b.id, $("#eT", bg).value, $("#eA", bg).value); bg.remove(); openBook(b.id); };
-}
-
 /* ================= review ================= */
 let rv = null;
+const rvView = { page: false, lens: true };          // whole page vs block crop; magnifier on/off
 async function openReview(highOnly = false) {
   let list = await api("review_list", state.book.id, "open");
   if (highOnly) list = list.filter(f => f.priority === "high");
-  rv = { list, i: 0, editing: false, item: null, total: list.length, decided: 0, undo: [] };
+  rv = { list, i: 0, editing: false, item: null, total: list.length, decided: 0, undo: [], pageImg: {} };
   const el = document.createElement("div"); el.className = "review"; el.id = "review";
   document.body.appendChild(el);
   document.addEventListener("keydown", rvKeys);
   await rvShow();
 }
-function closeReview() { document.removeEventListener("keydown", rvKeys); $("#review")?.remove(); rv = null; openBook(state.current, "overview"); }
+function closeReview() { document.removeEventListener("keydown", rvKeys); $("#review")?.remove(); $("#rvHelp")?.remove(); rv = null; openBook(state.current, "overview"); }
+function rvCandidates(it) {
+  const seen = new Set([it.word]), out = [];
+  for (const w of [...(it.suggestions || []), ...(it.lookup?.nearest || [])]) if (w && !seen.has(w)) { seen.add(w); out.push(w); }
+  return out.slice(0, 5);
+}
 async function rvShow() {
   const el = $("#review");
   const open = rv.list.filter(f => !f.decision);
-  const top = `<div class="rv-top"><button id="rvBack">← Back</button><span class="title">${esc(state.book.title)}</span><span class="grow"></span>
+  const top = `<div class="rv-top"><button id="rvBack">${ic("prev")} Back</button><span class="title">${esc(state.book.title)}</span><span class="grow"></span>
     <span class="small muted">${rv.list.length ? `${Math.min(rv.i + 1, rv.list.length)} / ${rv.list.length}` : ""}</span>
     <span class="pill high">${open.filter(f => f.priority === "high").length} high</span><span class="pill">${open.length} open</span>
-    <button class="ghost" id="rvHigh" title="Show only high-priority">High only</button></div>
+    <button class="ghost" id="rvHigh" title="Show only high-priority">High only</button>
+    <button class="ghost" id="rvHelpBtn" title="Keyboard shortcuts (?)">${ic("help")}</button></div>
     <div class="rv-prog"><i style="width:${rv.total ? 100 * rv.decided / rv.total : 0}%"></i></div>`;
+  const wire = () => { $("#rvBack").onclick = closeReview; $("#rvHelpBtn").onclick = rvHelp; };
   if (rv.i >= rv.list.length) {
     rv.loading = false; rv.item = null;
     el.innerHTML = top + `<div class="rv-body"><div class="done-msg"><div class="big">అయిపోయింది!</div>
       <p>No more words to review here.</p><p class="muted small">Next: “Finish” teaches your lexicon, then publish.</p>
-      <p><button class="primary" id="rvDone">Back to book</button> ${rv.undo.length ? '<button id="rvUndoEnd">↶ Undo last</button>' : ""}</p></div></div><div></div>`;
+      <p><button class="primary" id="rvDone">Back to book</button> ${rv.undo.length ? `<button id="rvUndoEnd">${ic("undo")} Undo last</button>` : ""}</p></div></div><div></div>`;
     $("#rvUndoEnd") && ($("#rvUndoEnd").onclick = rvUndo);
-    $("#rvBack").onclick = closeReview; $("#rvDone").onclick = closeReview; $("#rvHigh").onclick = () => { closeReview(); };
+    wire(); $("#rvDone").onclick = closeReview; $("#rvHigh").onclick = closeReview;
     if (rv.decided) confetti();
     return;
   }
@@ -514,62 +691,137 @@ async function rvShow() {
   rv.loading = true; rv.item = null;           // keys are ignored until this word is on screen
   const item = await api("review_item", state.book.id, f.id);
   if (!rv || rv.list[rv.i]?.id !== f.id) return;   // user moved on meanwhile
-  rv.item = item;
-  const it = rv.item;
+  rv.item = item; rv.scan = item.scan; rv.box = item.scan?.box || null; rv.exact = !!item.scan?.exact;
+  const it = item;
   const at = it.paragraph.slice(it.start, it.end) === it.word ? it.start : it.paragraph.indexOf(it.word);
   const paraHtml = at >= 0
     ? wordsHtml(it.paragraph, it.tokens, {}, { start: at, end: at + it.word.length, cls: it.priority === "high" ? "flag-high" : "flag-low" })
     : esc(it.paragraph);
+  const cands = rvCandidates(it);
+  const many = it.count > 1;
   el.innerHTML = top + `
     <div class="rv-body">
-      <div class="scan rv-card">${it.crop ? `<img src="${it.crop}" alt="scan">` : `<div class="none">No scan image for this page</div>`}</div>
+      <div class="rv-scan rv-card">
+        <div class="scan" id="rvScan"></div>
+        <div class="lens" id="rvLens" ${rvView.lens ? "" : "hidden"}><div class="lens-box"></div></div>
+        <div class="scan-tools"><button class="ghost small" id="rvPage">${ic("page")} ${rvView.page ? "Show the paragraph" : "Show whole page"} <kbd>P</kbd></button>
+          <button class="ghost small" id="rvLensBtn">${ic("zoom")} ${rvView.lens ? "Hide" : "Show"} magnifier <kbd>Z</kbd></button>
+          <span class="tiny muted grow" id="rvBoxNote"></span></div>
+      </div>
       <div class="rv-card"><div class="para" id="para">${paraHtml}</div>
         <div class="meta"><span class="pill ${it.priority === "high" ? "high" : ""}">${it.priority}</span>
-          <span>${(REASONS[it.reason] || [it.reason])[0]}</span><span>· page ${it.page}</span><span class="grow"></span>
-          <button id="editPara" class="ghost small">✎ Edit paragraph (E)</button></div>
-        <p class="tiny muted" style="margin-top:10px">Wavy underline: not in dictionary · dotted: known word + ending · click any word to check it.</p></div>
+          <span>${(REASONS[it.reason] || [it.reason])[0]}</span><span>· page ${it.page}</span>${many ? `<span>· ${it.count} times in this book</span>` : ""}<span class="grow"></span>
+          <button id="editPara" class="ghost small">${ic("edit")} Edit paragraph <kbd>E</kbd></button></div>
+        <p class="tiny muted" style="margin-top:10px">Click any word: it is outlined on the scan and looked up. Wavy underline: not in the dictionary. Dotted: known word + ending.</p></div>
       <div id="rvDict">${dictCard(it.lookup, { onUse: 1 })}</div>
     </div>
     <div class="rv-bar">
-      <div class="bigword">${esc(it.word)}</div>
-      <div class="choices">
-        ${it.suggestions.slice(0, 3).map((sg, k) => `<button class="sg" data-sg="${esc(sg)}"><kbd>${k + 1}</kbd>${esc(sg)}</button>`).join("")}
-        <input class="fix" id="fix" placeholder="type the fix…">
-        <label class="small muted"><input type="checkbox" id="allOcc"> whole book</label>
-        <button id="aBtn"><kbd>A</kbd> Correct as is</button><button id="sBtn"><kbd>S</kbd> Skip</button>
-        <button class="ghost" id="uBtn" ${rv.undo.length ? "" : "disabled"}><kbd>U</kbd> Undo</button>
+      <div class="rv-word"><div class="bigword">${esc(it.word)}</div><div class="tiny muted">${many ? `${it.count}× in this book` : "once in this book"}</div></div>
+      <div class="rv-main">
+        <div class="choices">${cands.map((sg, k) => `<button class="sg" data-sg="${esc(sg)}" title="Replace with this"><kbd>${k + 1}</kbd>${esc(sg)}</button>`).join("") || `<span class="small muted">No close dictionary word. Type the fix:</span>`}
+          <input class="fix" id="fix" placeholder="type the fix… (Enter)">
+          <label class="small muted" title="Replace this word everywhere in the book"><input type="checkbox" id="allOcc" ${many ? "" : "disabled"}> whole book</label></div>
+        <div class="choices">
+          <button id="aBtn" class="ok-btn">${ic("check")} Correct as is${many ? " (all)" : ""} <kbd>A</kbd></button>
+          ${many ? `<button id="iBtn">${ic("ignore")} Ignore all ${it.count} <kbd>I</kbd></button>` : ""}
+          <button id="sBtn">${ic("skip")} Skip <kbd>S</kbd></button>
+          <span class="grow"></span>
+          <button class="ghost" id="pBtn" title="Previous word (←)" ${rv.i ? "" : "disabled"}>${ic("prev")}</button>
+          <button class="ghost" id="nBtn" title="Next word (→)">${ic("next")}</button>
+          <button class="ghost" id="uBtn" ${rv.undo.length ? "" : "disabled"}>${ic("undo")} Undo <kbd>U</kbd></button>
+        </div>
       </div>
-      <div class="keys"><kbd>1-3</kbd> suggestion · <kbd>Enter</kbd> typed fix<br><kbd>A</kbd> correct · <kbd>S</kbd> skip · <kbd>U</kbd> undo · <kbd>Esc</kbd></div>
     </div>`;
-  $("#rvBack").onclick = closeReview;
+  wire();
   $("#rvHigh").onclick = () => { rv.list = rv.list.filter((x, k) => k < rv.i || x.priority === "high"); rvShow(); };
   $$("[data-sg]").forEach(b => b.onclick = () => rvDecide("fix", b.dataset.sg));
   bindDict($("#rvDict"), it.lookup, { onUse: w => rvDecide("fix", w) });
   $$("#para .w").forEach(w => w.onclick = () => {
     if (rv.editing) return;
     $$("#para .w.sel").forEach(x => x.classList.remove("sel")); w.classList.add("sel");
-    showLookup($("#rvDict"), w.dataset.w);
+    showLookup($("#rvDict"), w.dataset.w, w.classList.contains("flag-high") || w.classList.contains("flag-low") ? { onUse: x => rvDecide("fix", x) } : {});
+    rvLocate(w.dataset.w, +w.dataset.s);
   });
   $("#aBtn").onclick = () => rvDecide("approve"); $("#sBtn").onclick = () => rvDecide("skip");
-  $("#uBtn").onclick = rvUndo;
+  $("#iBtn") && ($("#iBtn").onclick = () => rvDecide("skip", "", true));
+  $("#uBtn").onclick = rvUndo; $("#pBtn").onclick = () => rvMove(-1); $("#nBtn").onclick = () => rvMove(1);
   $("#editPara").onclick = rvEditPara;
+  $("#rvPage").onclick = () => { rvView.page = !rvView.page; rvShow(); };
+  $("#rvLensBtn").onclick = () => { rvView.lens = !rvView.lens; rvShow(); };
+  await rvDrawScan();
   rv.loading = false;
 }
-async function rvDecide(action, value = "") {
+async function rvDrawScan() {
+  const sc = rv.scan, el = $("#rvScan");
+  if (!el) return;
+  if (!sc) { el.innerHTML = `<div class="none">No scan image for this page</div>`; $("#rvLens").hidden = true; return; }
+  let src = sc.crop, rect = sc.rect;
+  if (rvView.page) {
+    src = rv.pageImg[sc.page] ||= await api("page_image", state.book.id, sc.page);
+    rect = [0, 0, sc.size[0], sc.size[1]];
+  }
+  if (!$("#rvScan")) return;
+  const size = [rect[2] - rect[0], rect[3] - rect[1]];
+  const rel = b => [b[0] - rect[0], b[1] - rect[1], b[2] - rect[0], b[3] - rect[1]];
+  el.innerHTML = `<div class="sv ${rvView.page ? "whole" : ""}"><img src="${src}" alt="Scan">
+    ${sc.line && rv.box ? `<div class="sv-line" style="${boxStyle(rel(sc.line), size)}"></div>` : ""}
+    ${rv.box ? `<div class="sv-box spot ${rv.exact ? "" : "approx"}" style="${boxStyle(rel(pad(rv.box, 6)), size)}"></div>` : ""}</div>`;
+  $("#rvBoxNote").textContent = !rv.box ? "Could not place this word on the scan." : rv.exact ? "" : "Dashed outline: approximate position.";
+  const img = $("img", el);
+  const toBox = () => { const b = $(".sv-box", el); if (b) b.scrollIntoView({ block: "center" }); };
+  img.complete ? toBox() : img.addEventListener("load", toBox, { once: true });
+  const lens = $("#rvLens");
+  if (lens && rvView.lens && rv.box) {
+    const draw = () => drawLens(lens, src, size, rel(rv.box), img.naturalWidth / size[0]);
+    img.complete ? draw() : img.addEventListener("load", draw, { once: true });
+  } else if (lens) lens.hidden = true;
+}
+function drawLens(lens, src, size, box, natScale) {
+  lens.hidden = false;
+  const W = lens.clientWidth, H = lens.clientHeight, bw = box[2] - box[0], bh = box[3] - box[1];
+  const Z = Math.max(1, Math.min((W * 0.7) / Math.max(bw, 1), (H * 0.62) / Math.max(bh, 1), 7));
+  const cx = (box[0] + box[2]) / 2, cy = (box[1] + box[3]) / 2;
+  lens.style.backgroundImage = `url("${src}")`;
+  lens.style.backgroundSize = `${size[0] * Z}px ${size[1] * Z}px`;
+  lens.style.backgroundPosition = `${W / 2 - cx * Z}px ${H / 2 - cy * Z}px`;
+  const lb = $(".lens-box", lens);
+  lb.className = "lens-box" + (rv.exact ? "" : " approx");
+  Object.assign(lb.style, { left: W / 2 - bw * Z / 2 - 4 + "px", top: H / 2 - bh * Z / 2 - 4 + "px", width: bw * Z + 8 + "px", height: bh * Z + 8 + "px" });
+  void natScale;
+}
+async function rvLocate(word, start) {
+  const it = rv.item; if (!it) return;
+  try {
+    const r = await api("word_box", state.book.id, it.page, it.para, start, word, rv.scan?.rect || null);
+    if (!r || !rv || rv.item !== it) return;
+    if (!r.crop) r.crop = rv.scan.crop;                // same block: keep the image we have
+    rv.scan = r; rv.box = r.box; rv.exact = r.exact;
+    rvDrawScan();
+  } catch { /* leave the scan as it is */ }
+}
+function rvMove(d) {
+  if (!rv || rv.loading || rv.busy) return;
+  const i = Math.max(0, Math.min(rv.i + d, rv.list.length));
+  if (i !== rv.i) { rv.i = i; rvShow(); }
+}
+async function rvDecide(action, value = "", allOcc = null) {
   // Always act on the word that is actually displayed, never on a stale index.
   if (!rv || rv.loading || rv.busy || !rv.item) return;
   const f = rv.list[rv.i];
   if (!f || f.id !== rv.item.id) return;
   rv.busy = true;
   try {
-    const all = $("#allOcc")?.checked || false;
-    if (!all) rv.undo.push({ i: rv.i, id: f.id, word: f.word, page: rv.item.page, para: rv.item.para, text: rv.item.paragraph, action });
+    const all = allOcc ?? ($("#allOcc")?.checked || false);
     const r = await api("review_decide", state.book.id, f.id, action, value, all);
-    rv.list.forEach(x => { if (x.id === f.id || ((action === "approve" || (action === "fix" && all)) && x.word === f.word && !x.decision)) x.decision = { action, value }; });
+    const ids = new Set(r.ids || [f.id]);
+    // A whole-book replacement changes text on many pages: not undoable from here.
+    if (!(action === "fix" && all)) rv.undo.push({ i: rv.i, ids: [...ids], id: f.id, word: f.word, page: rv.item.page, para: rv.item.para, text: rv.item.paragraph, action });
+    rv.list.forEach(x => { if (ids.has(x.id)) x.decision = { action, value }; });
     rv.decided += r.decided;
     rv.list = rv.list.filter((x, k) => k <= rv.i || !x.decision);
     rv.i++;
-    toast(action === "fix" ? `Fixed → ${value}` : action === "approve" ? `“${f.word}” is correct (learned)` : "Skipped");
+    toast(action === "fix" ? `Fixed → ${value}${all ? " (whole book)" : ""}` : action === "approve" ? `“${f.word}” is correct${ids.size > 1 ? ` (${ids.size} places)` : ""}, learned`
+      : all ? `Ignored “${f.word}” in ${ids.size} places` : "Skipped");
     rv.busy = false;
     rvShow();
   } catch (e) { rv.busy = false; toast(e.message); }
@@ -577,54 +829,76 @@ async function rvDecide(action, value = "") {
 async function rvUndo() {
   if (!rv || rv.loading || rv.busy) return;
   const u = rv.undo.pop();
-  if (!u) return toast("Nothing to undo (whole-book fixes can't be undone here)");
+  if (!u) return toast("Nothing to undo (whole-book replacements can't be undone here)");
   rv.busy = true;
   try {
     if (u.action === "fix") await api("save_paragraph", state.book.id, u.page, u.para, u.text);
-    await api("review_undo", state.book.id, u.id);
+    await api("review_undo", state.book.id, u.ids);
     const f = rv.list.find(x => x.id === u.id) || { id: u.id, word: u.word };
     f.decision = null;
+    rv.list.forEach(x => { if (u.ids.includes(x.id)) x.decision = null; });
     rv.list = rv.list.filter(x => x.id !== u.id);
     rv.i = Math.min(u.i, rv.list.length);
     rv.list.splice(rv.i, 0, f);
-    rv.decided = Math.max(0, rv.decided - 1);
-    toast(`Undone: “${u.word}”`);
+    rv.decided = Math.max(0, rv.decided - u.ids.length);
+    toast(`Undone: “${u.word}”${u.action === "approve" ? " (it stays in your lexicon)" : ""}`);
   } catch (e) { toast(e.message); }
   rv.busy = false; rvShow();
 }
 function rvEditPara() {
   const p = $("#para"); if (rv.editing) return;
   rv.editing = true; p.textContent = rv.item.paragraph; p.contentEditable = "true"; p.focus();
-  $("#editPara").textContent = "Save paragraph (Ctrl+Enter)"; $("#editPara").onclick = rvSavePara;
+  $("#editPara").innerHTML = `Save paragraph <kbd>Ctrl+Enter</kbd>`; $("#editPara").onclick = rvSavePara;
 }
 async function rvSavePara() {
   const it = rv.item;
   await api("save_paragraph", state.book.id, it.page, it.para, $("#para").innerText);
   await api("review_decide", state.book.id, it.id, "skip", "", false);
+  rv.undo.push({ i: rv.i, ids: [it.id], id: it.id, word: it.word, page: it.page, para: it.para, text: it.paragraph, action: "fix" });
   rv.editing = false; rv.list[rv.i].decision = { action: "edited" }; rv.decided++; rv.i++;
   toast("Paragraph saved"); rvShow();
 }
+const RV_KEYS = [["1 – 5", "use that suggestion"], ["Enter", "use the typed fix"], ["A", "correct as is (every place it appears)"],
+  ["I", "ignore every place it appears"], ["S", "skip this one"], ["← →", "previous / next word"], ["U  or  Ctrl+Z", "undo"],
+  ["E", "edit the whole paragraph"], ["P", "whole page / paragraph view"], ["Z", "magnifier on / off"], ["?", "this help"], ["Esc", "close"]];
+function rvHelp() {
+  if ($("#rvHelp")) return $("#rvHelp").remove();
+  const bg = document.createElement("div"); bg.className = "modal-bg"; bg.id = "rvHelp";
+  bg.innerHTML = `<div class="modal"><h3>Review shortcuts</h3><table class="keys-t">${RV_KEYS.map(([k, d]) => `<tr><td><kbd>${k}</kbd></td><td>${d}</td></tr>`).join("")}</table>
+    <p class="small muted">Any other key starts typing a fix. With a Telugu keyboard on, click the box first.</p><div class="actions"><button class="primary" id="hOk">Got it</button></div></div>`;
+  document.body.appendChild(bg);
+  bg.onclick = e => { if (e.target === bg || e.target.id === "hOk") bg.remove(); };
+}
 function rvKeys(e) {
   if (!rv) return;
+  if ($("#rvHelp")) { if (e.key === "Escape" || e.key === "?") { e.preventDefault(); $("#rvHelp").remove(); } return; }
   const typing = document.activeElement && (document.activeElement.id === "fix" || document.activeElement.isContentEditable);
-  if ((e.key === "z" && (e.ctrlKey || e.metaKey)) && !rv.editing) { e.preventDefault(); return rvUndo(); }
-  if (e.key === "Escape") { if (rv.editing) { rv.editing = false; rvShow(); } else closeReview(); return; }
+  if ((e.key === "z" && (e.ctrlKey || e.metaKey)) && !rv.editing && !typing) { e.preventDefault(); return rvUndo(); }
+  if (e.key === "Escape") { if (rv.editing) { rv.editing = false; rvShow(); } else if (typing) document.activeElement.blur(); else closeReview(); return; }
   if (rv.editing) { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); rvSavePara(); } return; }
   if (typing) { if (e.key === "Enter") { e.preventDefault(); const v = $("#fix").value.trim(); if (v) rvDecide("fix", v); } return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "?") { e.preventDefault(); return rvHelp(); }
+  if (e.key === "ArrowRight") { e.preventDefault(); return rvMove(1); }
+  if (e.key === "ArrowLeft") { e.preventDefault(); return rvMove(-1); }
   if (rv.i >= rv.list.length || rv.loading || rv.busy || !rv.item) return;
-  const sg = rv.item.suggestions || [];
-  if (["1", "2", "3"].includes(e.key) && sg[+e.key - 1]) { e.preventDefault(); rvDecide("fix", sg[+e.key - 1]); }
-  else if (e.key === "a" || e.key === "A") { e.preventDefault(); rvDecide("approve"); }
-  else if (e.key === "s" || e.key === "S") { e.preventDefault(); rvDecide("skip"); }
-  else if (e.key === "e" || e.key === "E") { e.preventDefault(); rvEditPara(); }
-  else if (e.key === "u" || e.key === "U") { e.preventDefault(); rvUndo(); }
-  else if (e.key === "ArrowRight") { rv.i = Math.min(rv.i + 1, rv.list.length); rvShow(); }
-  else if (e.key === "ArrowLeft") { rv.i = Math.max(rv.i - 1, 0); rvShow(); }
-  else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) { e.preventDefault(); const fx = $("#fix"); fx.focus(); fx.value += e.key; }
+  const sg = rvCandidates(rv.item), k = e.key.toLowerCase();
+  if (/^[1-5]$/.test(e.key) && sg[+e.key - 1]) { e.preventDefault(); rvDecide("fix", sg[+e.key - 1]); }
+  else if (k === "a") { e.preventDefault(); rvDecide("approve"); }
+  else if (k === "i" && rv.item.count > 1) { e.preventDefault(); rvDecide("skip", "", true); }
+  else if (k === "s") { e.preventDefault(); rvDecide("skip"); }
+  else if (k === "e") { e.preventDefault(); rvEditPara(); }
+  else if (k === "u") { e.preventDefault(); rvUndo(); }
+  else if (k === "p") { e.preventDefault(); rvView.page = !rvView.page; rvShow(); }
+  else if (k === "z") { e.preventDefault(); rvView.lens = !rvView.lens; rvShow(); }
+  else if (e.key.length === 1) { e.preventDefault(); const fx = $("#fix"); fx.focus(); fx.value += e.key; }
 }
 
 /* ================= start ================= */
 (async () => {
+  hydrateIcons();
+  try { prefs = Object.assign(prefs, await api("prefs")); } catch { /* defaults */ }
+  applyPrefs();
   await loadBooks();
   state.job = await api("job_status");
   if (state.books.length) await openBook(state.job.running ? state.job.book : state.books[0].id); else renderBook();

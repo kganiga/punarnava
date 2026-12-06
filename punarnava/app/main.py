@@ -20,6 +20,8 @@ from .api import Api
 
 UI = Path(__file__).resolve().parent / "ui"
 FONTS = Path(__file__).resolve().parent.parent.parent / "fonts"
+ICON = Path(__file__).resolve().parent.parent.parent / "scripts" / "punarnava.ico"
+APP_ID = "Punarnava.Desktop"
 
 
 def make_server(api: Api, token: str, port: int = 0) -> ThreadingHTTPServer:
@@ -41,7 +43,8 @@ def make_server(api: Api, token: str, port: int = 0) -> ThreadingHTTPServer:
             path = self.path.split("?")[0]
             if path in ("/", "/index.html"):
                 return self._send(200, (UI / "index.html").read_bytes(), "text/html; charset=utf-8")
-            static = {"/app.css": "text/css; charset=utf-8", "/app.js": "text/javascript; charset=utf-8"}
+            static = {"/app.css": "text/css; charset=utf-8", "/app.js": "text/javascript; charset=utf-8",
+                      "/icon.svg": "image/svg+xml"}
             if path in static:
                 return self._send(200, (UI / path[1:]).read_bytes(), static[path])
             if path.startswith("/fonts/"):
@@ -78,6 +81,18 @@ def _log_when_windowless():
     sys.stdout = sys.stderr = log
 
 
+def _windows_app_id():
+    """Own taskbar identity on Windows, so the window shows Punarnava's icon instead of
+    being grouped under Python's."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     _log_when_windowless()
     ap = argparse.ArgumentParser(prog="punarnava.app")
@@ -105,9 +120,10 @@ def main(argv=None):
             pass
         return
 
-    api.window = webview.create_window("Punarnava · పునర్నవ", url, width=1280, height=860,
-                                       min_size=(960, 640))
-    webview.start()
+    _windows_app_id()
+    api.window = webview.create_window("Punarnava · పునర్నవ", url, width=1320, height=880,
+                                       min_size=(1024, 680), background_color="#f5efe3")
+    webview.start(icon=str(ICON) if ICON.exists() else None)
 
 
 if __name__ == "__main__":

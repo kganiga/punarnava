@@ -4,23 +4,29 @@
 <meta charset="utf-8">
 <title>Punarnava · పునర్నవ</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <div class="app">
   <aside>
     <div class="brand">
-      <div class="logo">పు</div>
-      <div><h1>Punarnava</h1><p>Old Telugu books, made new again</p></div>
+      <img class="logo" src="/icon.svg" alt="" width="40" height="40">
+      <div>
+        <h1>Punarnava <span class="te">పునర్నవ</span></h1>
+        <p>Old Telugu books, made new again</p>
+      </div>
     </div>
     <div class="side-actions">
-      <button class="primary" id="addBtn">+ Add a scanned book</button>
-      <button id="dictBtn">📖 Dictionary &amp; lexicon</button>
+      <button class="primary" id="addBtn"><i data-ic="plus"></i> Add a scanned book</button>
+      <button id="dictBtn"><i data-ic="book"></i> Dictionary &amp; lexicon</button>
     </div>
     <div class="side-h">Library</div>
     <div class="books" id="books"></div>
-    <div class="offline"><i></i> Works offline. Nothing leaves this computer.</div>
+    <div class="side-foot">
+      <div class="offline"><i></i> Offline. Nothing leaves this computer.</div>
+      <label class="switch" title="Subtle animations. They never slow down OCR."><input type="checkbox" id="motionToggle"><span></span> Motion</label>
+    </div>
   </aside>
   <main id="mainScroll"><div class="wrap" id="main"></div></main>
 </div>

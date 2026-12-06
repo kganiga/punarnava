@@ -2,7 +2,7 @@
 
 *Made new again.* Punarnava is a fully offline tool that turns old scanned Telugu books (PDFs) into clean, proofread text, with outputs for print (PDF) and e-readers (EPUB).
 
-It's a desktop app for Windows (via WSL2), Linux and Mac, and it runs on an ordinary laptop with no GPU. The target pace is one book per day: OCR runs overnight, and you proofread in the morning.
+It's a desktop app for Windows (native, see SETUP.md), Linux and Mac, and it runs on an ordinary laptop with no GPU. The target pace is one book per day: OCR runs overnight, and you proofread in the morning.
 
 ```bash
 python -m punarnava.app        # opens the Punarnava window
@@ -72,7 +72,7 @@ Note the average seconds per page, then compare one output `.md` against its sca
 | Tesseract 5 (old-style OCR) on this page | 3.9% akshara errors, 15 of 247 words wrong |
 | Flagging: OCR errors caught | 13 of 14 flagged; the 3 debris errors flagged high; the right fix suggested for డగ్లస్, స్వేచ్ఛ, హంతకుడికి, హార్పర్‌తోనూ |
 | Flagging: correct text | 0 high-priority false alarms; ~55 low-priority (verb forms not yet in the word list) |
-| IndicOCR | pending: first run on the laptop |
+| IndicOCR | Default: original weights, 0.1% akshara error on the real test page, ~160-320 s/page on an i7-10510U. Optional 8-bit GGUF build: 0.4%, ~80-150 s/page |
 
 Low-priority noise drops as the lexicon learns and with the optional Wikipedia word list (`scripts/fetch_wordlists.sh`).
 

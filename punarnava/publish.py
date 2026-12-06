@@ -57,17 +57,28 @@ def _split_md(md: str) -> tuple[dict, list[str]]:
 
 # ---------- EPUB ----------
 
+def _pandoc() -> str:
+    """System pandoc if installed, else the copy bundled by the pypandoc_binary wheel."""
+    exe = shutil.which("pandoc")
+    if exe:
+        return exe
+    try:
+        import pypandoc
+        return pypandoc.get_pandoc_path()
+    except Exception:
+        raise RuntimeError("pandoc not found: pip install pypandoc_binary (or install pandoc)") from None
+
+
 def to_epub(md_path: Path, out: Path) -> Path:
-    if not shutil.which("pandoc"):
-        raise RuntimeError("pandoc not found: sudo apt install pandoc")
+    pandoc = _pandoc()
     css = out.with_suffix(".css")
     css.write_text(EPUB_CSS, encoding="utf-8")
     subprocess.run([
-        "pandoc", str(md_path), "-o", str(out),
+        pandoc, str(md_path), "-o", str(out),
         "--css", str(css),
         "--epub-embed-font", str(FONT_FILE),
         "--split-level=1", "--toc",
-    ], check=True)
+    ], check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # no console flash on Windows
     css.unlink()
     return out
 

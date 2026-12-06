@@ -10,6 +10,7 @@ import argparse
 import json
 import mimetypes
 import secrets
+import sys
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -65,7 +66,20 @@ def make_server(api: Api, token: str, port: int = 0) -> ThreadingHTTPServer:
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
+def _log_when_windowless():
+    """Started by the desktop shortcut (pythonw.exe) there is no console: send output and
+    crash reports to <library>/app.log instead of losing them."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    import os
+    home = Path(os.environ.get("PUNARNAVA_HOME", Path.home() / "Punarnava"))
+    home.mkdir(parents=True, exist_ok=True)
+    log = open(home / "app.log", "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = log
+
+
 def main(argv=None):
+    _log_when_windowless()
     ap = argparse.ArgumentParser(prog="punarnava.app")
     ap.add_argument("--browser", action="store_true", help="open in your browser instead of a window")
     ap.add_argument("--port", type=int, default=0)

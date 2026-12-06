@@ -7,3 +7,4 @@ regex
 typst
 pytest
 pywebview
+pypandoc_binary

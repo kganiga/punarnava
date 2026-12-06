@@ -58,7 +58,7 @@ def test_ocr_pdf_writes_outputs_and_resumes(tmp_path, monkeypatch):
     assert StubParser.calls == 2
     for d, ext in (("images", "png"), ("json", "json"), ("text", "md")):
         assert (book / d / f"p0001.{ext}").exists()
-    assert json.loads((book / "json" / "p0001.json").read_text())["blocks"]
+    assert json.loads((book / "json" / "p0001.json").read_text(encoding="utf-8"))["blocks"]
 
     StubParser.calls = 0
     ocr.ocr_pdf(pdf, book, dpi=50)        # all pages: 1-2 already done

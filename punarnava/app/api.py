@@ -22,6 +22,7 @@ import regex
 
 from .. import autofix, flagging, publish, telugu
 from ..dictionary import Dictionary, spellcheck
+from ..imageio import imread
 from ..lexicon import Lexicon
 
 WORD_EDGE = r"(?<![\w‌‍])({})(?![\w‌‍])"
@@ -129,9 +130,9 @@ class Api:
         cache = d / ".pages"
         if cache.exists():
             return int(cache.read_text())
-        try:
-            import fitz
-            n = fitz.open(str(d / "source.pdf")).page_count
+        try:                # book pages, not PDF pages: two-page spreads count as two
+            from .. import ocr
+            n = len(ocr.page_plan(d / "source.pdf", d))
         except Exception:
             n = len(list((d / "text").glob("p*.md")))
         cache.write_text(str(n))
@@ -415,7 +416,7 @@ class Api:
 
 def _encode_crop(img_path: Path, bbox, max_w: int = 1400) -> str:
     import cv2
-    img = cv2.imread(str(img_path))
+    img = imread(img_path)
     if img is None:
         return None
     if bbox:
@@ -453,7 +454,7 @@ def _book_counts(api: "Api", d: Path) -> dict:
 
 def _thumb(img_path: Path, width: int):
     import cv2
-    img = cv2.imread(str(img_path))
+    img = imread(img_path)
     if img is None:
         return None
     h, w = img.shape[:2]

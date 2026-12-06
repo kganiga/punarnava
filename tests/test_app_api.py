@@ -51,7 +51,7 @@ def test_full_flow_fixes_text_and_learns(api, tmp_path):
 
     for f in high:
         api.review_decide(b, f["id"], "fix", f["suggestions"][0])
-    text = "".join(p.read_text() for p in (api._book(b) / "clean").glob("p*.md"))
+    text = "".join(p.read_text(encoding="utf-8") for p in (api._book(b) / "clean").glob("p*.md"))
     assert "ిపిల్లలు" not in text and "లేరుl" not in text and "ముసలమ్మా" not in text
     assert "పిల్లలు కూడా" in text and "లేరు." in text
 
@@ -73,7 +73,7 @@ def test_fix_whole_book(api, tmp_path):
     b = _ready_book(api, tmp_path)
     f = [f for f in api.review_list(b) if f["word"] == "ఆగలేదు"][0]
     api.review_decide(b, f["id"], "fix", "ఆగిపోలేదు", True)
-    text = "".join(p.read_text() for p in (api._book(b) / "clean").glob("p*.md"))
+    text = "".join(p.read_text(encoding="utf-8") for p in (api._book(b) / "clean").glob("p*.md"))
     assert text.count("ఆగిపోలేదు") == 2 and "ఆగలేదు" not in text
 
 

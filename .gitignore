@@ -8,3 +8,5 @@ books/
 .DS_Store
 data/lexicon/base/
 .pytest_cache/
+data/indicocr/
+input/

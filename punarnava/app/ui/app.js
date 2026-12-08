@@ -542,18 +542,32 @@ async function refreshLive() {
     if (el.className !== cls) el.className = cls;
     if (done.has(p)) { const r = Math.min(2, (s || med) / med); el.style.setProperty("--c", `hsl(${Math.round(130 - 95 * (r - .5) / 1.5)} 40% 42%)`); }
     el.title = `Page ${p}${s ? ` · ${dur(s)}` : done.has(p) ? "" : running && p === L.reading ? " · being read" : " · not read yet"}`;
-    el.onclick = () => { if (done.has(p)) { S.follow = false; $("#lvFollow").checked = false; showLivePage(p, false); } };
+    el.onclick = () => {
+      if (done.has(p)) { S.follow = false; $("#lvFollow").checked = false; showLivePage(p, false); }
+      else if (running && p === L.reading) { S.hold = 0; S.follow = true; $("#lvFollow").checked = true; showReadingPage(p); }
+    };
   });
   // the page being read right now
   if (running && L.reading) {
-    if (L.reading !== S.reading) { S.reading = L.reading; S.readingImg = L.reading_image || null; }
-    S.since = L.reading_since; S.offset = L.now ? L.now - Date.now() / 1000 : 0;
+    if (L.reading !== S.reading) { S.reading = L.reading; S.readingImg = L.reading_image || null; S.seen = L.now; }
+    // the scan's file time marks the start, unless the scan was made in an earlier run
+    const stale = !L.reading_since || L.now - L.reading_since > Math.max(900, 4 * S.avg);
+    S.since = stale ? S.seen : L.reading_since; S.offset = L.now ? L.now - Date.now() / 1000 : 0;
   } else { S.reading = 0; S.since = null; }
   renderNow(running);
-  // the scan and text below always belong to the same page
+  // the scan and text below always belong to the same page.
+  // While reading: show the page in progress; when it finishes, the pen writes its text beside
+  // that same scan, holds a moment, then moves on to the next page being read.
+  const justDone = S.prevLatest !== undefined && L.latest && L.latest !== S.prevLatest;
+  S.prevLatest = L.latest || 0;
   if (L.latest) S.latest = L.latest;
-  if (!S.shown && L.done.length) showLivePage(S.latest || L.done[L.done.length - 1], false);
-  else if (S.follow && S.latest && S.latest !== S.shown) showLivePage(S.latest, true);
+  if (S.follow) {
+    if (justDone) { S.hold = Date.now() + Math.min(30000, Math.max(6000, 400 * S.avg)); showLivePage(L.latest, true); }
+    else if (Date.now() > (S.hold || 0) || !S.shown) {
+      if (running && S.reading) { if (S.shown !== S.reading || !S.shownReading) showReadingPage(S.reading); }
+      else if (S.latest && (S.shown !== S.latest || S.shownReading)) showLivePage(S.latest, false);
+    }
+  } else if (!S.shown && L.done.length) showLivePage(S.latest || L.done[L.done.length - 1], false);
   $("#ticker").textContent = (L.job.book === state.current ? L.job.log : []).slice(-14).join("\n");
   $("#ticker").scrollTop = 1e6;
   $("#liveBtns").innerHTML = liveButtons();
@@ -581,13 +595,44 @@ function renderNow(running) {
     const el2 = S.since ? Date.now() / 1000 + S.offset - S.since : 0;
     const k = S.avg ? Math.min(0.97, el2 / S.avg) : 0;
     $("#nowBar").style.width = (S.avg ? 100 * k : 8) + "%";
+    moveReadLine();
     $("#nowTxt").textContent = !S.avg ? `${clock(el2)} so far` : el2 < S.avg
       ? `${clock(el2)} so far · about ${dur(S.avg - el2)} left (estimate)` : `${clock(el2)} so far · longer than usual: a dense page`;
   };
   tick(); S.tick = setInterval(tick, 1000);
 }
+async function showReadingPage(p) {
+  // the page OCR is working on right now: its full scan on the left, a "being read" card on the right
+  const S = state.live; S.shown = p; S.shownReading = true;
+  $$("#pgrid .pg.shown").forEach(x => x.classList.remove("shown")); $(`#pgrid .pg[data-p="${p}"]`)?.classList.add("shown");
+  $("#lvTitle").textContent = `Page ${p}`;
+  $("#lvSub").textContent = "being read now · its text appears here the moment it is done";
+  $("#lvText").classList.remove("writing");
+  $("#lvText").innerHTML = `<div class="reading-card">
+      <svg class="leaf big" viewBox="0 0 240 26" aria-hidden="true"><rect x="1" y="2" width="238" height="22" rx="11"/>
+        <circle cx="40" cy="13" r="2.2"/><circle cx="200" cy="13" r="2.2"/>
+        <path class="etch" d="M14 9 H232"/><path class="etch e2" d="M14 13 H34 M46 13 H194 M206 13 H230"/><path class="etch e3" d="M14 17 H226"/></svg>
+      <div class="rc-title">Reading page ${p}…</div>
+      <div class="small muted">The text is written out here, beside its scan, as soon as this page is finished.</div>
+      <div class="skel"><i style="width:92%"></i><i style="width:86%"></i><i style="width:95%"></i><i style="width:70%"></i><i style="width:90%"></i><i style="width:82%"></i></div>
+    </div>`;
+  $("#lvScan").innerHTML = S.readingImg ? `<div class="sv reading"><img src="${S.readingImg}" alt=""></div>` : `<div class="none">Loading the scan of page ${p}…</div>`;
+  const img = await api("page_image", state.current, p);
+  if (!$("#lvScan") || S.shown !== p || !S.shownReading) return;
+  if (img) $("#lvScan").innerHTML = `<div class="sv reading"><img src="${img}" alt="Page ${p}"><div class="read-line" id="readLine"></div></div>`;
+  moveReadLine();
+}
+function moveReadLine() {
+  // an estimate only: OCR reports no position, so the line follows elapsed time / typical page time
+  const S = state.live, el = $("#readLine");
+  if (!el || !S.since) return;
+  const t = Date.now() / 1000 + S.offset - S.since;
+  const k = S.avg ? Math.min(0.97, t / S.avg) : 0.5;
+  el.style.top = (100 * k) + "%";
+  el.parentElement.style.setProperty("--k", (100 * k) + "%");
+}
 async function showLivePage(p, reveal) {
-  const S = state.live; S.shown = p;
+  const S = state.live; S.shown = p; S.shownReading = false;
   $$("#pgrid .pg.shown").forEach(x => x.classList.remove("shown")); $(`#pgrid .pg[data-p="${p}"]`)?.classList.add("shown");
   const C = await api("compare", state.current, p, true);
   if (!$("#lvScan") || S.shown !== p) return;

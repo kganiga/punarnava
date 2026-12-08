@@ -365,3 +365,6 @@ body.calm .leaf .etch { stroke-dashoffset: 0; }
 .skel i { display: block; height: 11px; border-radius: 6px; background: linear-gradient(90deg, var(--paper-2) 0%, #efe6d4 50%, var(--paper-2) 100%); background-size: 200% 100%; animation: skel 1.8s ease-in-out infinite; }
 @keyframes skel { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 body.calm .skel i, body.calm .read-line, body.calm .sv.reading::after { animation: none; transition: none; }
+.reading-card .rc-time { font-size: 17px; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+.reading-card .rc-bar { max-width: 360px; margin: 6px auto 12px; height: 7px; }
+.reading-card .rc-last { margin-top: 14px; }

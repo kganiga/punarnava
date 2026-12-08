@@ -613,9 +613,15 @@ async function showReadingPage(p) {
         <circle cx="40" cy="13" r="2.2"/><circle cx="200" cy="13" r="2.2"/>
         <path class="etch" d="M14 9 H232"/><path class="etch e2" d="M14 13 H34 M46 13 H194 M206 13 H230"/><path class="etch e3" d="M14 17 H226"/></svg>
       <div class="rc-title">Reading page ${p}…</div>
-      <div class="small muted">The text is written out here, beside its scan, as soon as this page is finished.</div>
+      <div class="rc-time" id="rcTime">starting…</div>
+      <div class="now-bar rc-bar"><i id="rcBar"></i></div>
+      <div class="small muted">The reading model gives a page's text all at once, when the whole page is done.
+        Then it is written out here, beside this scan.</div>
+      ${S.latest ? `<button class="rc-last" id="rcLast">${ic("prev")} Meanwhile, see page ${S.latest}, the last one read</button>` : ""}
       <div class="skel"><i style="width:92%"></i><i style="width:86%"></i><i style="width:95%"></i><i style="width:70%"></i><i style="width:90%"></i><i style="width:82%"></i></div>
     </div>`;
+  const last = $("#rcLast");
+  if (last) last.onclick = () => { S.follow = false; $("#lvFollow").checked = false; showLivePage(S.latest, false); };
   $("#lvScan").innerHTML = S.readingImg ? `<div class="sv reading"><img src="${S.readingImg}" alt=""></div>` : `<div class="none">Loading the scan of page ${p}…</div>`;
   const img = await api("page_image", state.current, p);
   if (!$("#lvScan") || S.shown !== p || !S.shownReading) return;
@@ -625,9 +631,15 @@ async function showReadingPage(p) {
 function moveReadLine() {
   // an estimate only: OCR reports no position, so the line follows elapsed time / typical page time
   const S = state.live, el = $("#readLine");
-  if (!el || !S.since) return;
+  if (!S.since) return;
   const t = Date.now() / 1000 + S.offset - S.since;
   const k = S.avg ? Math.min(0.97, t / S.avg) : 0.5;
+  if ($("#rcTime")) {
+    $("#rcTime").textContent = !S.avg ? `${clock(t)} so far` : t < S.avg
+      ? `${clock(t)} so far · about ${dur(S.avg - t)} to go` : `${clock(t)} so far · a dense page, taking longer than usual`;
+    $("#rcBar").style.width = (S.avg ? 100 * k : 8) + "%";
+  }
+  if (!el) return;
   el.style.top = (100 * k) + "%";
   el.parentElement.style.setProperty("--k", (100 * k) + "%");
 }

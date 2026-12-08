@@ -553,8 +553,10 @@ async function refreshLive() {
     // the scan's file time marks the start, unless the scan was made in an earlier run
     const stale = !L.reading_since || L.now - L.reading_since > Math.max(900, 4 * S.avg);
     S.since = stale ? S.seen : L.reading_since; S.offset = L.now ? L.now - Date.now() / 1000 : 0;
+    S.preview = L.reading_blocks || null;
   } else { S.reading = 0; S.since = null; }
   renderNow(running);
+  if (S.shownReading && S.shown === S.reading) renderPreview();
   // the scan and text below always belong to the same page.
   // While reading: show the page in progress; when it finishes, the pen writes its text beside
   // that same scan, holds a moment, then moves on to the next page being read.
@@ -606,7 +608,7 @@ async function showReadingPage(p) {
   const S = state.live; S.shown = p; S.shownReading = true;
   $$("#pgrid .pg.shown").forEach(x => x.classList.remove("shown")); $(`#pgrid .pg[data-p="${p}"]`)?.classList.add("shown");
   $("#lvTitle").textContent = `Page ${p}`;
-  $("#lvSub").textContent = "being read now · its text appears here the moment it is done";
+  $("#lvSub").textContent = "being read now · paragraphs appear as they are read";
   $("#lvText").classList.remove("writing");
   $("#lvText").innerHTML = `<div class="reading-card">
       <svg class="leaf big" viewBox="0 0 240 26" aria-hidden="true"><rect x="1" y="2" width="238" height="22" rx="11"/>
@@ -615,18 +617,47 @@ async function showReadingPage(p) {
       <div class="rc-title">Reading page ${p}…</div>
       <div class="rc-time" id="rcTime">starting…</div>
       <div class="now-bar rc-bar"><i id="rcBar"></i></div>
-      <div class="small muted">The reading model gives a page's text all at once, when the whole page is done.
-        Then it is written out here, beside this scan.</div>
+      <div class="small muted" id="rcNote">Finding the paragraphs on the page…</div>
       ${S.latest ? `<button class="rc-last" id="rcLast">${ic("prev")} Meanwhile, see page ${S.latest}, the last one read</button>` : ""}
-      <div class="skel"><i style="width:92%"></i><i style="width:86%"></i><i style="width:95%"></i><i style="width:70%"></i><i style="width:90%"></i><i style="width:82%"></i></div>
+      <div class="draft" id="rcDraft"></div>
+      <div class="skel" id="rcSkel"><i style="width:92%"></i><i style="width:86%"></i><i style="width:95%"></i><i style="width:70%"></i><i style="width:90%"></i><i style="width:82%"></i></div>
     </div>`;
+  S.drafted = 0;
   const last = $("#rcLast");
   if (last) last.onclick = () => { S.follow = false; $("#lvFollow").checked = false; showLivePage(S.latest, false); };
   $("#lvScan").innerHTML = S.readingImg ? `<div class="sv reading"><img src="${S.readingImg}" alt=""></div>` : `<div class="none">Loading the scan of page ${p}…</div>`;
   const img = await api("page_image", state.current, p);
   if (!$("#lvScan") || S.shown !== p || !S.shownReading) return;
   if (img) $("#lvScan").innerHTML = `<div class="sv reading"><img src="${img}" alt="Page ${p}"><div class="read-line" id="readLine"></div></div>`;
+  S.drafted = 0; if ($("#rcDraft")) $("#rcDraft").innerHTML = "";
+  renderPreview();
   moveReadLine();
+}
+function renderPreview() {
+  // paragraphs appear as the reader finishes them; their boxes on the scan show what is done
+  const S = state.live, P = S.preview, sv = $("#lvScan .sv.reading"), draft = $("#rcDraft");
+  if (!P || !draft) return;
+  const W = P.width || 1, H = P.height || 1, next = (P.reading || [])[0];
+  const read = P.blocks.filter(b => b.text);
+  const todo = P.blocks.filter(b => b.text == null && (P.reading || []).includes(b.order)).length;
+  if (sv) {
+    sv.classList.add("mapped");
+    $$(".pv", sv).forEach(x => x.remove());
+    sv.insertAdjacentHTML("beforeend", P.blocks.map(b => {
+      const [x0, y0, x1, y1] = b.rect, cls = b.text ? "done" : b.order === next ? "now" : (P.reading || []).includes(b.order) ? "todo" : "skip";
+      return `<div class="pv ${cls}" style="left:${100 * x0 / W}%;top:${100 * y0 / H}%;width:${100 * (x1 - x0) / W}%;height:${100 * (y1 - y0) / H}%"></div>`;
+    }).join(""));
+  }
+  const total = read.length + todo;
+  $("#rcNote").textContent = !total ? "Finding the paragraphs on the page…"
+    : todo ? `${read.length} of ${total} paragraphs read · a first draft, tidied up when the page is done`
+      : "Every paragraph read · tidying up the page…";
+  if (read.length < S.drafted) { draft.innerHTML = ""; S.drafted = 0; }
+  draft.insertAdjacentHTML("beforeend", read.slice(S.drafted).map(b =>
+    `<p class="${motion() ? "fresh" : ""}${/title|header/i.test(b.label) ? " h" : ""}">${esc(b.text.replace(/^#+\s*/, ""))}</p>`).join(""));
+  S.drafted = read.length;
+  const sk = $("#rcSkel"); if (sk) sk.style.display = total && !todo ? "none" : "";
+  if (sv && S.drafted) $("#readLine")?.classList.add("hide");
 }
 function moveReadLine() {
   // an estimate only: OCR reports no position, so the line follows elapsed time / typical page time
@@ -637,7 +668,8 @@ function moveReadLine() {
   if ($("#rcTime")) {
     $("#rcTime").textContent = !S.avg ? `${clock(t)} so far` : t < S.avg
       ? `${clock(t)} so far · about ${dur(S.avg - t)} to go` : `${clock(t)} so far · a dense page, taking longer than usual`;
-    $("#rcBar").style.width = (S.avg ? 100 * k : 8) + "%";
+    const P = S.preview, n = P ? P.blocks.filter(b => b.text).length : 0, all = P ? n + (P.reading || []).filter(o => !P.blocks.find(b => b.order === o && b.text)).length : 0;
+    $("#rcBar").style.width = (all ? 100 * n / all : S.avg ? 100 * k : 8) + "%";
   }
   if (!el) return;
   el.style.top = (100 * k) + "%";

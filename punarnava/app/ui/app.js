@@ -97,13 +97,20 @@ let state = { books: [], current: null, book: null, stats: null, tab: "overview"
 
 /* ================= sidebar ================= */
 async function loadBooks() {
-  state.books = await api("list_books");
+  const [books, q] = await Promise.all([api("list_books"), api("queue_list").catch(() => null)]);
+  state.books = books;
+  if (q) {
+    state.queue = q;
+    state.queued = new Set(q.items.filter(it => it.state === "waiting" || it.state === "reading" || it.state === "cleaning").map(it => it.book));
+    const n = state.queued.size, qc = $("#queueCount");
+    if (qc) { qc.hidden = !n; qc.textContent = n; }
+  }
   $("#books").innerHTML = state.books.map(b => {
     const pct = progressPct(b);
     return `<div class="book-item ${b.id === state.current && state.view === "book" ? "active" : ""}" data-id="${b.id}">
       <div class="t">${esc(b.title)}</div>
       ${b.author ? `<div class="a">${esc(b.author)}</div>` : ""}
-      <div class="s">${b.busy ? '<span class="busy-dot"></span>' : ""}${b.pages} pages · ${stageLabel(b)}</div>
+      <div class="s">${b.busy ? '<span class="busy-dot"></span>' : ""}${b.pages} pages · ${stageLabel(b)}${state.queued?.has(b.id) ? ' · <span class="q-tag">queued</span>' : ""}</div>
       <div class="mini-bar"><i style="width:${pct}%"></i></div>
       <button class="bk-more ghost" data-more="${b.id}" title="More: details, delete" aria-label="More">⋯</button></div>`;
   }).join("") || `<p class="muted small" style="padding:0 12px">No books yet. Add a scanned PDF to begin.</p>`;
@@ -130,6 +137,7 @@ function stageLabel(b) {
 }
 
 $("#addBtn").onclick = () => addBookDialog();
+$("#queueBtn").onclick = () => openQueue();
 $("#dictBtn").onclick = () => openDictionary();
 
 /* ---------- title / author: guessed, always editable ---------- */
@@ -400,16 +408,19 @@ async function poll() {
   // A hidden window does not need updates: check rarely, so the OCR gets the CPU.
   if (document.hidden && state.job?.running) { state.pollTimer = setTimeout(poll, 5000); return; }
   state.job = await api("job_status");
+  if (state.view === "queue") renderQueue(await api("queue_list"));
   if (state.view === "book" && state.book) {
     if (state.tab === "live") await refreshLive();
     else if (state.tab === "overview") renderJobBar();
   }
   if (state.job.running) state.pollTimer = setTimeout(poll, state.job.kind === "ocr" ? 2000 : 900);
-  else if (state.current) {
+  else state.pollTimer = null;
+  if (!state.job.running && state.current) {
     const kind = state.job.kind;
     [state.book, state.stats] = await Promise.all([api("book", state.current), api("stats", state.current)]);
     loadBooks();
     if (state.view === "book") renderBook();
+    if (state.queue?.running) return watchJobs();      // the queue starts the next step itself
     if (!state.job.error && kind) toast(`${kind === "ocr" ? "Reading" : kind[0].toUpperCase() + kind.slice(1)} finished`);
     if (kind === "publish" && !state.job.error) confetti();
   }
@@ -1120,6 +1131,73 @@ function rvKeys(e) {
   else if (e.key.length === 1) { e.preventDefault(); const fx = $("#fix"); fx.focus(); fx.value += e.key; }
 }
 
+/* ================= reading queue ================= */
+const Q_STATE = { waiting: "Waiting", reading: "Reading…", cleaning: "Cleaning & finding words…", done: "Done",
+  stopped: "Stopped (continues where it was)", error: "Failed" };
+async function openQueue() {
+  state.view = "queue";
+  await loadBooks();
+  renderQueue(state.queue, true);
+  watchJobs();
+}
+function renderQueue(q, enter) {
+  if (state.view !== "queue" || !q) return;
+  state.queue = q;
+  const j = state.job || {};
+  const rows = q.items.map((it, k) => {
+    const b = it.summary || {}, busy = j.running && j.book === it.book;
+    const pct = busy && j.total ? Math.round(100 * j.done / j.total) : null;
+    return `<div class="q-row ${it.state}" data-b="${it.book}">
+      <div class="q-n">${k + 1}</div>
+      <div class="grow"><div class="te q-t">${esc(b.title || it.book)}</div>
+        <div class="small muted">${b.ocr_done ?? 0}/${b.pages ?? "?"} pages read${it.pages ? ` · pages ${esc(it.pages)}` : ""} · <b class="q-s">${esc(Q_STATE[it.state] || it.state)}</b>${it.error ? ` <span class="err-inline">${esc(it.error)}</span>` : ""}</div>
+        ${busy ? `<div class="small muted">${esc(j.message || "")}</div>${pct != null ? `<div class="mini-bar" style="height:5px"><i style="width:${pct}%"></i></div>` : `<div class="indet"><i></i></div>`}` : ""}</div>
+      <div class="row">
+        <button class="ghost icon" data-up="${it.book}" title="Move up" ${k === 0 ? "disabled" : ""}>↑</button>
+        <button class="ghost icon" data-down="${it.book}" title="Move down" ${k === q.items.length - 1 ? "disabled" : ""}>↓</button>
+        <button class="ghost" data-pages="${it.book}" title="Read only some pages">Pages…</button>
+        <button class="ghost icon" data-rm="${it.book}" title="Remove from the queue" ${busy ? "disabled" : ""}>${ic("close")}</button></div></div>`;
+  }).join("");
+  const rep = q.report || {}, rb = rep.books || [];
+  const report = rb.length ? `<div class="card q-report"><h3>Last run${rep.started ? ` · started ${esc(rep.started)}` : ""}${rep.updated ? `, last update ${esc(rep.updated)}` : ""}</h3>
+    <table class="q-table"><tr><th>Book</th><th>Result</th><th>Pages read</th><th>Hours</th><th>To review</th></tr>
+    ${rb.map(r => `<tr><td class="te">${esc(r.title || r.book)}</td><td>${esc(Q_STATE[r.state] || r.state || "")}${r.error ? `: ${esc(r.error)}` : ""}</td>
+      <td>${r.pages_read ?? ""}</td><td>${r.hours ?? ""}</td><td>${r.flags_open != null ? `${r.flags_open} (${r.high_open} likely errors)` : ""}</td></tr>`).join("")}</table></div>` : "";
+  const notQueued = state.books.filter(b => !q.items.some(it => it.book === b.id) && b.ocr_done < b.pages);
+  $("#main").innerHTML = `<div class="${enter ? "view-enter" : ""}">
+    <div class="head"><div class="grow"><h2>Reading queue</h2>
+      <div class="by small muted">Books are read one after another, then cleaned and their words to review found. Leave the computer on overnight; stopping loses nothing.</div></div>
+      <div class="row">${q.running
+        ? `<button id="qStop">${ic("stop")} Stop after this page</button>`
+        : `<button class="primary" id="qStart" ${q.items.some(it => it.state !== "done") ? "" : "disabled"}>${ic("play")} Start the queue</button>`}</div></div>
+    ${q.items.length ? `<div class="card q-list">${rows}</div>` : `<div class="card"><p class="muted">The queue is empty. Add books below, or with ⋯ → Add to reading queue in the library.</p></div>`}
+    ${notQueued.length ? `<div class="card"><h3>Add a book</h3><div class="q-add">${notQueued.map(b => `<button class="ghost" data-add="${b.id}">${ic("plus")} <span class="te">${esc(b.title)}</span> <span class="muted small">${b.ocr_done}/${b.pages}</span></button>`).join("")}</div></div>` : ""}
+    ${report}</div>`;
+  const act = (sel, fn) => $$(sel).forEach(el => el.onclick = async () => { try { renderQueue(await fn(el)); loadBooks(); } catch (e) { toast(e.message); } });
+  act("[data-up]", el => api("queue_move", el.dataset.up, -1));
+  act("[data-down]", el => api("queue_move", el.dataset.down, 1));
+  act("[data-rm]", el => api("queue_remove", el.dataset.rm));
+  act("[data-add]", el => api("queue_add", el.dataset.add, ""));
+  $$("[data-pages]").forEach(el => el.onclick = () => {
+    const it = q.items.find(x => x.book === el.dataset.pages);
+    const v = prompt("Pages to read (like 1-20, 25). Leave empty for all pages not read yet:", it?.pages || "");
+    if (v !== null) api("queue_add", it.book, v.trim()).then(r => { renderQueue(r); });
+  });
+  $("#qStart") && ($("#qStart").onclick = async () => { renderQueue(await api("queue_start")); loadBooks(); watchJobs(); });
+  $("#qStop") && ($("#qStop").onclick = async () => { renderQueue(await api("queue_stop", false)); toast("The queue stops after the page being read"); });
+}
+// The queue starts jobs on its own, so keep an eye on the job state while it runs.
+function watchJobs() {
+  clearTimeout(state.watchTimer);
+  state.watchTimer = setTimeout(async () => {
+    const [j, q] = await Promise.all([api("job_status"), api("queue_list")]);
+    state.job = j;
+    if (state.view === "queue") renderQueue(q);
+    if (j.running && !state.pollTimer) poll();
+    if (q.running || j.running) watchJobs(); else { state.queue = q; loadBooks(); }
+  }, 3000);
+}
+
 /* ================= start ================= */
 (async () => {
   hydrateIcons();
@@ -1174,6 +1252,7 @@ function bookMenu(id, x, y) {
   if (!b) return;
   const m = document.createElement("div"); m.id = "bkMenu"; m.className = "bk-menu";
   m.innerHTML = `<button data-m="open">${ic("book")} Open</button><button data-m="details">${ic("edit")} Details…</button><button data-m="reread">${ic("undo")} Read all pages again…</button>
+    <button data-m="queue">${ic("play")} ${state.queued?.has(id) ? "Remove from reading queue" : "Add to reading queue"}</button>
     <button data-m="delete" class="danger">${ic("trash")} Delete book…</button>`;
   document.body.appendChild(m);
   m.style.left = Math.min(x, innerWidth - m.offsetWidth - 8) + "px";
@@ -1187,6 +1266,11 @@ function bookMenu(id, x, y) {
     if (btn.dataset.m === "open") return openBook(id);
     if (btn.dataset.m === "details") { await openBook(id); return editDialog(); }
     if (btn.dataset.m === "reread") { await openBook(id); return rereadPages("all"); }
+    if (btn.dataset.m === "queue") {
+      if (state.queued?.has(id)) { await api("queue_remove", id); toast("Removed from the reading queue"); }
+      else { await api("queue_add", id, ""); toast("Added to the reading queue", { label: "Open queue", run: openQueue }); }
+      return loadBooks();
+    }
     deleteBook(b);
   });
   $("button", m).focus();

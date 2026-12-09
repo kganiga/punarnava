@@ -186,3 +186,26 @@ def test_plan_pages_and_printed_numbering(api, tmp_path):
     assert api.plan_pages(b, "1-2", printed=True)["pages"] == [2, 3]
     assert api.set_numbering(b, None)["page_offset"] is None
     assert api.detect_numbering(b)["offset"] is None            # test pages print no numbers
+
+
+def test_queue_reads_cleans_and_flags_books_in_order(api, tmp_path):  # noqa: F811
+    import time
+    from test_app_api import _pdf
+    a = api.add_book(str(_pdf(tmp_path)), "ఒకటి", "")["id"]
+    b = api.add_book(str(_pdf(tmp_path)), "రెండు", "")["id"]
+    api.queue_add(a, "1-2")
+    api.queue_add(b)
+    api.queue_move(b, -1)                                   # b first now
+    assert [it["book"] for it in api.queue_list()["items"]] == [b, a]
+    api.queue_start()
+    t = time.time()
+    while api.queue_list()["running"] and time.time() - t < 120:
+        time.sleep(0.1)
+    q = api.queue_list()
+    assert [it["state"] for it in q["items"]] == ["done", "done"], q["items"]
+    assert api.book(b)["ocr_done"] == 3 and api.book(a)["ocr_done"] == 2      # page choice kept
+    assert api.book(a)["flagged"] and api.book(b)["flagged"]
+    rep = {r["book"]: r for r in q["report"]["books"]}
+    assert rep[b]["state"] == "done" and rep[a]["pages_read"] == 2
+    api.queue_remove(a)
+    assert [it["book"] for it in api.queue_list()["items"]] == [b]

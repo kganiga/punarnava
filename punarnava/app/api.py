@@ -290,6 +290,147 @@ class Api:
         shutil.move(str(d), str(dest))
         return {"moved_to": str(dest)}
 
+    # ---------------- queue: several books, one after another (e.g. overnight) ----------------
+    # <library>/../queue.json  {"running": bool, "items": [{"book", "pages", "state", ...}]}
+    # Each book is read (only pages not read yet, so a stopped book continues where it was),
+    # then cleaned and its words to review found, unless it already has review work.
+    # <library>/../queue_report.json keeps what happened, for the morning.
+
+    def _queue_path(self) -> Path:
+        return library_root().parent / "queue.json"
+
+    def _queue(self) -> dict:
+        q = _read_json(self._queue_path(), {"running": False, "items": []})
+        q["items"] = [it for it in q["items"] if (library_root() / it["book"] / "book.json").exists()]
+        return q
+
+    def queue_list(self):
+        q = self._queue()
+        books = {}
+        for it in q["items"]:
+            try:
+                books[it["book"]] = self._summary(self._book(it["book"]))
+            except ValueError:
+                pass
+        return {"running": q["running"], "items": [it | {"summary": books.get(it["book"])} for it in q["items"]],
+                "report": _read_json(library_root().parent / "queue_report.json", {})}
+
+    def queue_add(self, book_id: str, pages: str = ""):
+        self._book(book_id)
+        q = self._queue()
+        q["items"] = [it for it in q["items"] if it["book"] != book_id]
+        q["items"].append({"book": book_id, "pages": pages, "state": "waiting"})
+        _write_json(self._queue_path(), q)
+        return self.queue_list()
+
+    def queue_remove(self, book_id: str):
+        q = self._queue()
+        q["items"] = [it for it in q["items"] if it["book"] != book_id]
+        _write_json(self._queue_path(), q)
+        return self.queue_list()
+
+    def queue_move(self, book_id: str, step: int):
+        q = self._queue()
+        i = next((k for k, it in enumerate(q["items"]) if it["book"] == book_id), None)
+        if i is not None:
+            j = max(0, min(len(q["items"]) - 1, i + step))
+            q["items"].insert(j, q["items"].pop(i))
+            _write_json(self._queue_path(), q)
+        return self.queue_list()
+
+    def queue_start(self):
+        q = self._queue()
+        q["running"] = True
+        for it in q["items"]:
+            if it["state"] in ("stopped", "error"):
+                it["state"] = "waiting"
+        _write_json(self._queue_path(), q)
+        _write_json(library_root().parent / "queue_report.json",
+                    {"started": time.strftime("%Y-%m-%d %H:%M"), "books": []})
+        if not getattr(self, "_queue_thread", None) or not self._queue_thread.is_alive():
+            self._queue_thread = threading.Thread(target=self._queue_loop, daemon=True)
+            self._queue_thread.start()
+        return self.queue_list()
+
+    def queue_stop(self, now: bool = False):
+        """Stop the queue after the current page (or at once with now=True). Nothing is lost."""
+        q = self._queue()
+        q["running"] = False
+        _write_json(self._queue_path(), q)
+        if self.job.running and getattr(self, "_queue_book", None) == self.job.book:
+            self.stop_now() if now else self.stop_job()
+        return self.queue_list()
+
+    def _queue_set(self, book_id: str, **kw):
+        q = self._queue()
+        for it in q["items"]:
+            if it["book"] == book_id:
+                it.update(kw)
+        _write_json(self._queue_path(), q)
+
+    def _queue_report(self, entry: dict):
+        path = library_root().parent / "queue_report.json"
+        r = _read_json(path, {"books": []})
+        r["books"] = [b for b in r.get("books", []) if b["book"] != entry["book"]] + [entry]
+        r["updated"] = time.strftime("%Y-%m-%d %H:%M")
+        _write_json(path, r)
+
+    def _queue_wait(self):
+        while self.job.running:
+            time.sleep(2)
+        return self.job.error
+
+    def _queue_loop(self):
+        while True:
+            q = self._queue()
+            todo = [it for it in q["items"] if it["state"] == "waiting"]
+            if not q["running"] or not todo:
+                q["running"] = False if not todo else q["running"]
+                _write_json(self._queue_path(), q)
+                self._queue_book = None
+                return
+            if self.job.running:              # something the user started: wait for it
+                self._queue_wait()
+                continue
+            it = todo[0]
+            b, d = it["book"], library_root() / it["book"]
+            self._queue_book = b
+            self._queue_set(b, state="reading", started=time.strftime("%H:%M"))
+            t0 = time.time()
+            before = len(list((d / "json").glob("p*.json")))
+            entry = {"book": b, "title": _read_json(d / "book.json", {}).get("title", b)}
+            try:
+                opts = {"pages": it["pages"]} if it.get("pages") else {}
+                self.start_job(b, "ocr", opts)
+                err = self._queue_wait()
+                stopped = self.job.stop or self.job.killed
+                read = len(list((d / "json").glob("p*.json"))) - before
+                entry |= {"pages_read": read, "hours": round((time.time() - t0) / 3600, 2)}
+                if err:
+                    raise RuntimeError(err)
+                if stopped:
+                    self._queue_set(b, state="stopped")
+                    entry["state"] = "stopped"
+                    self._queue_report(entry)
+                    continue
+                # clean + find words to review, but never over review work already done
+                if not (d / "review.json").exists() and not (d / ".approved").exists():
+                    self._queue_set(b, state="cleaning")
+                    self.start_job(b, "autofix", {"overwrite": True})
+                    if (err := self._queue_wait()):
+                        raise RuntimeError(err)
+                    self.start_job(b, "flag", {})
+                    if (err := self._queue_wait()):
+                        raise RuntimeError(err)
+                s = self._summary(d)
+                entry |= {"state": "done", "pages": s["pages"], "ocr_done": s["ocr_done"],
+                          "flags_open": s["flags_open"], "high_open": s["high_open"]}
+                self._queue_set(b, state="done", finished=time.strftime("%H:%M"))
+            except Exception as e:
+                entry |= {"state": "error", "error": str(e)[:300]}
+                self._queue_set(b, state="error", error=str(e)[:300])
+            self._queue_report(entry)
+
     def start_job(self, book_id: str, kind: str, options: dict | None = None):
         options = options or {}
         d = self._book(book_id)

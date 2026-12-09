@@ -420,3 +420,19 @@ button.danger:hover { background: rgba(155,44,31,.08); }
 #cPrinted { margin-left: 4px; }
 
 .dict .copy-w { margin-right: 6px; padding: 2px 10px; font-size: 12px; }
+
+/* reading queue */
+.q-list { padding: 4px 0; }
+.q-row { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line, rgba(0,0,0,.08)); }
+.q-row:last-child { border-bottom: 0; }
+.q-row .q-n { width: 22px; text-align: center; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.q-row .q-t { font-size: 16px; }
+.q-row.done .q-s { color: var(--ok, #2e7d4f); }
+.q-row.error .q-s, .err-inline { color: var(--danger, #a03a3a); }
+.q-row.reading .q-s, .q-row.cleaning .q-s { color: var(--accent); }
+.q-add { display: flex; flex-wrap: wrap; gap: 6px; }
+.q-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.q-table th, .q-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line, rgba(0,0,0,.08)); }
+.q-tag { color: var(--accent); font-weight: 600; }
+#queueBtn .pill { margin-left: 4px; }
+button.icon { padding: 4px 8px; min-width: 0; }

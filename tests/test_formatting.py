@@ -72,3 +72,12 @@ def test_first_picture_page_becomes_the_cover():
     assert "titlepage" in tex and "p0001_page.png" in tex and "WordSpace" in tex and "emergencystretch" in tex
     cover, _ = publish.cover_page([["కథ"], ["![](figures/p0002_page.png)"]])
     assert cover == ""                      # a picture page later in the book is not the cover
+
+
+def test_common_words_are_not_listed_as_unknown_but_still_checked():
+    pages = [["కలకలం రేగింది. కలకలం రేగింది. కలకలం రేగింది. జనవరిలో ఒక కొత్తపదం వచ్చింది."]]
+    lex = Lexicon()
+    before = {f.word: f.reason for f in flagging.flag_book(pages, lex)}
+    after = {f.word: f.reason for f in flagging.flag_book(pages, lex, common=lambda w: True)}
+    assert all(r != "unknown_rare" for r in after.values())
+    assert {w for w, r in before.items() if r != "unknown_rare"} <= set(after)    # stronger checks stay

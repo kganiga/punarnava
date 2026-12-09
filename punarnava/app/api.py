@@ -591,7 +591,7 @@ class Api:
             _write_json(d / "review.json", review)
         self.dic.ready.wait(timeout=60)
         allp = self._clean_pages(d)
-        found = flagging.flag_book(allp, Lexicon(), self.dic)
+        found = flagging.flag_book(allp, Lexicon(), self.dic, self._common())
         keep = [f for f in old.get("flags", []) if f["page"] not in drop]
         add = [f for f in flagging.to_json(found) if f["page"] in drop]
         _write_json(d / "flags.json", {"summary": flagging.summary(found, [p for p in allp if p]),
@@ -627,7 +627,7 @@ class Api:
         _write_json(d / "review.json", review)
         self.dic.ready.wait(timeout=60)
         pages = self._clean_pages(d)
-        fresh = flagging.flag_book(pages, Lexicon(), self.dic)
+        fresh = flagging.flag_book(pages, Lexicon(), self.dic, self._common())
         keep = [f for f in flags.get("flags", []) if f["page"] not in new]
         add = [f for f in flagging.to_json(fresh) if f["page"] in new]
         _write_json(d / "flags.json", {"summary": flagging.summary(fresh, pages),
@@ -746,7 +746,9 @@ class Api:
                 continue
             if scope == "wiki" and not _wiki_only(f):
                 continue
-            if scope not in ("all", "low", "wiki") and f["page"] != int(scope):
+            if scope == "common" and not _common_only(f):
+                continue
+            if scope not in ("all", "low", "wiki", "common") and f["page"] != int(scope):
                 continue
             review[f["id"]] = {"action": "skip", "value": "", "t": now, "bulk": True}
             n += 1
@@ -760,7 +762,8 @@ class Api:
         review = _read_json(d / "review.json", {})
         open_ = [f for f in flags if f["id"] not in review]
         return {"all": len(open_), "low": sum(f["priority"] == "low" for f in open_),
-                "wiki": sum(1 for f in open_ if _wiki_only(f))}
+                "wiki": sum(1 for f in open_ if _wiki_only(f)),
+                "common": sum(1 for f in open_ if _common_only(f))}
 
     def unskip_review(self, book_id: str):
         """Reopen every item closed by skip_review."""
@@ -796,6 +799,14 @@ class Api:
         tmp.write_text(new, encoding="utf-8")
         tmp.replace(f)
         return {"page": page, "para": para, "start": s, "old": word, "new": value}
+
+    def _common(self):
+        """Review setting "trust common words": forms common in Telugu corpora are not listed as
+        'not in dictionary' (data/lexicon/te_common.u64, scripts/build_common_words.py)."""
+        from .. import corpus
+        if not _prefs(self).get("trust_common_words") or not corpus.COMMON.exists():
+            return None
+        return lambda w: corpus.has(w, corpus.COMMON)
 
     def _known_word(self, w: str) -> bool:
         """For auto-clean's line joins: a word list, or a known stem + ending."""
@@ -842,7 +853,7 @@ class Api:
             raise RuntimeError("Run auto-fix first")
         self.job.report(0, 1, "Finding words to review...")
         self.dic.ready.wait(timeout=60)
-        flags = flagging.flag_book(pages, Lexicon(), self.dic)
+        flags = flagging.flag_book(pages, Lexicon(), self.dic, self._common())
         s = flagging.summary(flags, pages)
         _write_json(d / "flags.json", {"summary": s, "flags": flagging.to_json(flags)})
         (d / "review.json").unlink(missing_ok=True)
@@ -1104,6 +1115,13 @@ def _encode_crop(img_path: Path, bbox, max_w: int = 1400) -> str:
 def _wiki_only(f: dict) -> bool:
     """A low-priority "not in dictionary" word that Telugu Wikipedia does use."""
     return f["priority"] == "low" and f["reason"] in ("unknown_rare", "weak_spelling") and _wiki_has(f["word"])
+
+
+def _common_only(f: dict) -> bool:
+    """A low-priority "not in dictionary" word that is common in Telugu corpora."""
+    from .. import corpus
+    return (f["priority"] == "low" and f["reason"] == "unknown_rare" and corpus.COMMON.exists()
+            and corpus.has(f["word"], corpus.COMMON))
 
 
 def _wiki_has(w: str) -> bool:

@@ -20,8 +20,12 @@ from pathlib import Path
 from .telugu import key
 
 INDEX = Path(__file__).resolve().parent.parent / "data" / "lexicon" / "te_wiki.u64"
+# Common Telugu word forms: seen at least 3 times in the Leipzig Telugu corpora AND at least 10
+# times in CC-100 Telugu, and not a likely OCR letter-swap of a far more common word.
+# Built by scripts/build_common_words.py. Used only when the user turns it on (Review settings).
+COMMON = INDEX.with_name("te_common.u64")
 _lock = threading.Lock()
-_arr = None
+_arrs: dict = {}
 
 
 def word_hash(word: str) -> int:
@@ -34,18 +38,20 @@ def available(path: Path = INDEX) -> bool:
 
 
 def _load(path: Path = INDEX):
-    global _arr
-    if _arr is None:
+    arr = _arrs.get(path)
+    if arr is None:
         with _lock:
-            if _arr is None:
+            arr = _arrs.get(path)
+            if arr is None:
                 import numpy as np
-                _arr = np.fromfile(str(path), dtype="<u8") if path.exists() else np.zeros(0, "<u8")
-    return _arr
+                arr = np.fromfile(str(path), dtype="<u8") if path.exists() else np.zeros(0, "<u8")
+                _arrs[path] = arr
+    return arr
 
 
-def has(word: str) -> bool:
-    """True if Telugu Wikipedia uses this exact form (joiners ignored)."""
-    arr = _load()
+def has(word: str, path: Path = INDEX) -> bool:
+    """True if the list at path (default: Telugu Wikipedia) has this exact form (joiners ignored)."""
+    arr = _load(path)
     if not len(arr):
         return False
     import numpy as np
@@ -63,6 +69,5 @@ def build(words, out: Path = INDEX) -> int:
     tmp = out.with_suffix(".tmp")
     hs.tofile(str(tmp))
     tmp.replace(out)
-    global _arr
-    _arr = None
+    _arrs.pop(out, None)
     return len(hs)

@@ -24,8 +24,7 @@ def main():
     ap.add_argument("--pages", default="")
     ap.add_argument("--plain", action="store_true")
     a = ap.parse_args()
-    if not a.plain:
-        os.environ["PUNARNAVA_OCR_SPECULATE"] = "1"
+    os.environ["PUNARNAVA_OCR_SPECULATE"] = "0" if a.plain else "1"
     from punarnava import indicocr
     t = time.time()
     parser = indicocr.load("original")

@@ -331,7 +331,8 @@ function renderOverview() {
     </div>
     <div class="grid2">
       <div class="panel"><h3>What the checker found <span class="pill">${s.flag_rate ? (s.flag_rate * 100).toFixed(1) + "% of words" : "not run yet"}</span></h3>
-        <div class="bars" id="bars">${renderBars(s.by_reason || {})}</div></div>
+        <div class="bars" id="bars">${renderBars(s.by_reason || {})}</div>
+        <label class="radio small trust-common" title="Words seen often in large Telugu text collections (Leipzig corpora and CC-100) are not listed as 'Not in dictionary'. Every stronger check still runs. Measured on a test book: a third fewer words to review, and about 1 more real misread in 100 is missed (a misread that is itself a common word)."><input type="checkbox" id="trustCommon" ${prefs.trust_common_words ? "checked" : ""}> Don't list common Telugu words as "Not in dictionary" <span class="muted">(about a third fewer words to review)</span></label></div>
       <div class="panel"><h3>Review progress</h3>${renderDonut(b)}</div>
     </div>
     <div class="grid2">
@@ -345,6 +346,12 @@ function renderOverview() {
   requestAnimationFrame(() => {
     $("#trackFill").style.width = fill + "%";
     $$("#bars i").forEach(i => i.style.width = i.dataset.w);
+    const tc = $("#trustCommon");
+    if (tc) tc.onchange = async () => {
+      prefs.trust_common_words = tc.checked;
+      await api("set_pref", "trust_common_words", tc.checked).catch(() => {});
+      if (state.book.flagged) act2("flag"); else toast("Applies when the book is checked");
+    };
     const dc = $("#donutArc"); if (dc) dc.style.strokeDashoffset = dc.dataset.off;
     animateCounters($("#tabBody"));
   });
@@ -1420,6 +1427,7 @@ async function skipReviewDialog(page) {
   const bg = document.createElement("div"); bg.className = "modal-bg";
   bg.innerHTML = `<div class="modal"><h3>Skip review</h3>
     <p class="small">Skipped words keep their text as read and are not taught to your lexicon. You can reopen them any time.</p>
+    ${K.common ? `<label class="radio"><input type="radio" name="sk" value="common"> Skip the ${K.common} words that are common in Telugu text <span class="muted small">(measured: about 1 in 100 real misreads is such a word)</span></label>` : ""}
     ${K.wiki ? `<label class="radio"><input type="radio" name="sk" value="wiki"> Skip the ${K.wiki} words Telugu Wikipedia uses <span class="muted small">(about 3 in 10 real one-letter misreads are also Wikipedia words)</span></label>` : ""}
     <label class="radio"><input type="radio" name="sk" value="low" ${low ? "checked" : "disabled"}> Skip the ${low} low-priority words, keep the ${b.high_open} likely errors</label>
     ${page ? `<label class="radio"><input type="radio" name="sk" value="${page}"> Skip the rest of page ${page}</label>` : ""}
@@ -1435,7 +1443,7 @@ async function skipReviewDialog(page) {
   $("#skReopen", bg).onclick = async () => { const r = await api("unskip_review", b.id); after(`Reopened ${r.reopened} skipped words`); };
   $("#skGo", bg).onclick = async () => {
     const v = $("input[name=sk]:checked", bg).value;
-    const r = await api("skip_review", b.id, ["low", "all", "wiki"].includes(v) ? v : +v);
+    const r = await api("skip_review", b.id, ["low", "all", "wiki", "common"].includes(v) ? v : +v);
     after(`Skipped ${r.skipped} words`);
   };
   $("#skGo", bg).focus();

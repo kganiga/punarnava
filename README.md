@@ -78,6 +78,8 @@ Note the average seconds per page, then compare one output `.md` against its sca
 
 Low-priority noise drops as the lexicon learns and with the optional Wikipedia word list (`scripts/fetch_wordlists.sh`).
 
+Optional "common Telugu words" setting (Overview, under What the checker found): forms seen often in both the Leipzig Corpora Collection (Telugu, CC BY 4.0, https://wortschatz.uni-leipzig.de) and CC-100 Telugu (data.statmt.org/cc-100) are not listed as "Not in dictionary". On a 30-page test book: 33% -> 20% of words to review, likely errors unchanged (84); on 300 planted one-letter misreads, 97% still caught instead of 98%. Stored as hashes in `data/lexicon/te_common.u64` (`scripts/build_common_words.py`).
+
 ## Notes
 
 - Kindle store (KDP) does not list Telugu as a supported eBook language. EPUBs are for personal reading; test rendering of conjunct letters on your device.

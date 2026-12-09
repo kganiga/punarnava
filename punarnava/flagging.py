@@ -82,10 +82,12 @@ def _repair(candidate: str, lex: Lexicon, counts: Counter, frequent: list[str]) 
     return _near(candidate, frequent)
 
 
-def flag_book(pages: list[list[str]], lex: Lexicon, dic=None) -> list[Flag]:
+def flag_book(pages: list[list[str]], lex: Lexicon, dic=None, common=None) -> list[Flag]:
     """dic (optional punarnava.dictionary.Dictionary) adds dictionary-based suggestions
     and the 'weak_spelling' check (word only in the noisy subtitles list while a
-    dictionary word is one akshara away, e.g. స్వేచ్చ vs స్వేచ్ఛ)."""
+    dictionary word is one akshara away, e.g. స్వేచ్చ vs స్వేచ్ఛ).
+    common (optional word -> bool): forms common in large Telugu corpora; such a word is not
+    listed as "not in dictionary", but every stronger check still applies to it."""
     counts = Counter(telugu.key(w) for paras in pages for p in paras for w in telugu.words(p))
     frequent = [w for w, n in counts.most_common() if n >= FREQUENT]
     flags: list[Flag] = []
@@ -150,6 +152,8 @@ def flag_book(pages: list[list[str]], lex: Lexicon, dic=None) -> list[Flag]:
                         near = near + [w for w in dic.suggest(word) if w not in near]
                     if near and near[0] in frequent:
                         reason, sugg = "near_frequent", near[:4]
+                    elif common is not None and common(word):
+                        continue
                     elif counts[telugu.key(word)] <= RARE and near:
                         reason, sugg = "unknown_rare", near[:4]
                     elif counts[telugu.key(word)] <= RARE:

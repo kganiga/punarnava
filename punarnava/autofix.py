@@ -7,6 +7,9 @@ What it does:
   * Removes running headers/footers (lines repeated at page top/bottom across the book)
   * Removes stamp/catalogue lines (no Telugu, mostly digits), e.g. library stamps
   * Joins hard line breaks inside paragraphs; joins paragraphs split across pages
+  * A word broken at a line end (అనుభవి / స్తున్నారు) is joined back without a space, and
+    two words run together (నందుకున్నఅమెరికన్) are split, but only when a word list says so
+  * Punctuation spacing: no space before , . ; : ! ?  and none inside quotation marks
 """
 from collections import Counter
 from dataclasses import dataclass, field
@@ -14,6 +17,7 @@ from dataclasses import dataclass, field
 import regex
 
 from . import telugu
+from .figures import is_figure_line
 
 EDGE_LINES = 2           # how many lines at top/bottom of a page count as header/footer zone
 HEADER_MIN_SHARE = 0.3   # a line must repeat on >=30% of pages to be a running header
@@ -63,6 +67,9 @@ def clean_page(lines: list[str], page_no: int, headers: set[str], log: FixLog) -
     edge = set(nonblank_idx[:EDGE_LINES] + nonblank_idx[-EDGE_LINES:])
     kept = []
     for i, line in enumerate(lines):
+        if is_figure_line(line):           # a cropped picture (figures.py): always kept
+            kept.append(line)
+            continue
         bare = _strip_markdown_heading(line)
         if telugu.is_number_line(bare):
             log.add(page_no, "removed_page_number", line)
@@ -77,7 +84,79 @@ def clean_page(lines: list[str], page_no: int, headers: set[str], log: FixLog) -
     return kept
 
 
-def to_paragraphs(lines: list[str]) -> list[str]:
+TEL = r"\u0c00-\u0c7f\u200c\u200d"
+LAST_WORD = regex.compile(rf"([{TEL}]+)$")
+FIRST_WORD = regex.compile(rf"^([{TEL}]+)")
+# An independent vowel letter right after a Telugu letter inside one token: Telugu words only
+# have these at the start, so this is where a space went missing (నందుకున్నఅమెరికన్).
+GLUED = regex.compile(r"(?<=[\u0c15-\u0c39\u0c3e-\u0c4d\u0c02\u0c03])(?=[\u0c05-\u0c14])")
+
+
+class Words:
+    """Is this a real word? known(): the dictionaries (optional); seen(): weaker evidence such as
+    the Wikipedia word forms, which also hold fragments and typos (optional); counts: this book."""
+
+    def __init__(self, known=None, counts=None, seen=None):
+        self.known, self.seen, self.counts = known, seen, counts or Counter()
+
+    def real(self, w: str) -> bool:
+        """A word on its own: in a dictionary, or used elsewhere in this book too."""
+        return self.counts[w] > 1 or bool(self.known and self.known(w))
+
+    def strong(self, w: str) -> bool:
+        """Good enough to be the result of a join or a split."""
+        return bool(self.known and self.known(w)) or bool(self.seen and self.seen(w))
+
+
+def _line_join(out: str, nxt: str, words: "Words | None", fixes: list) -> str:
+    """Join two lines of one paragraph: a space, unless the line break split a word."""
+    a, b = LAST_WORD.search(out), FIRST_WORD.match(nxt)
+    if a and b:
+        w1, w2 = a.group(1), b.group(1)
+        if telugu.starts_with_mark(w2):            # a word cannot start with a vowel sign
+            fixes.append(("joined_broken_word", f"{w1} {w2} -> {w1}{w2}"))
+            return out + nxt
+        # the second half must not be a word of its own anywhere (dictionary, this book or
+        # Wikipedia): two real words side by side stay two words
+        if (words and words.strong(w1 + w2) and not words.real(w2)
+                and not (words.seen and words.seen(w2))):
+            fixes.append(("joined_broken_word", f"{w1} {w2} -> {w1}{w2}"))
+            return out + nxt
+    return out + " " + nxt
+
+
+def split_glued(text: str, words: "Words | None", fixes: list) -> str:
+    """Put back a missing space between two words, when both halves are known words and the
+    glued form is not."""
+    if not words or not words.known:
+        return text
+
+    def one(m):
+        tok = m.group()
+        cuts = [c.start() for c in GLUED.finditer(tok)]
+        for c in cuts:
+            left, right = tok[:c], tok[c:]
+            if (len(telugu.graphemes(left)) >= 2 and len(telugu.graphemes(right)) >= 2
+                    and not words.real(tok) and words.strong(left) and words.strong(right)):
+                fixes.append(("split_glued_words", f"{tok} -> {left} {right}"))
+                return left + " " + right
+        return tok
+    return regex.sub(rf"[{TEL}]+", one, text)
+
+
+def tidy_punctuation(text: str) -> str:
+    """No space before , . ; : ! ? and none just inside quotation marks; one space after , ; : ! ?
+    when a Telugu letter follows. Ellipses, dashes and initials (ఇ.డి.మోరెల్) are left alone."""
+    t = regex.sub(r"(?<=[\p{L}\p{M}\d)\]”’])[ \t]+([,;:!?]|\.(?!\.))", r"\1", text)
+    t = regex.sub(r"([“‘])[ \t]+", r"\1", t)
+    t = regex.sub(r"\([ \t]+", "(", t)
+    t = regex.sub(r"[ \t]+\)", ")", t)
+    t = regex.sub(r"[ \t]+([”’])(?=\s|$|[,.;:!?)])", r"\1", t)
+    t = regex.sub(rf"([,;:!?])(?=[{TEL}])", r"\1 ", t)
+    return t
+
+
+def to_paragraphs(lines: list[str], words: "Words | None" = None, fixes: list | None = None) -> list[str]:
     """Blank line = paragraph break. Lines inside a paragraph are joined.
 
     Verse (padyam) is hard to detect reliably, so lines starting with a verse
@@ -85,9 +164,15 @@ def to_paragraphs(lines: list[str]) -> list[str]:
     """
     paras, cur = [], []
     for line in lines + [""]:
+        if is_figure_line(line):          # a picture is a paragraph of its own
+            if cur:
+                paras.append(_join(cur, words, fixes))
+                cur = []
+            paras.append(line.strip())
+            continue
         if not line.strip():
             if cur:
-                paras.append(_join(cur))
+                paras.append(_join(cur, words, fixes))
                 cur = []
         else:
             cur.append(line.strip())
@@ -97,27 +182,44 @@ def to_paragraphs(lines: list[str]) -> list[str]:
 VERSE_MARK = regex.compile(r"^(ఉ|చ|మ|కం|సీ|తే|ఆ|శా|మత్త|గీ|ద్వి)\s*\.")
 
 
-def _join(lines: list[str]) -> str:
+def _join(lines: list[str], words: "Words | None" = None, fixes: list | None = None) -> str:
     if any(VERSE_MARK.match(l) for l in lines):
         return "\n".join(lines)  # keep verse line structure
+    fixes = fixes if fixes is not None else []
     out = lines[0]
     for nxt in lines[1:]:
         if out.endswith("-") and not out.endswith(" -"):
             out = out[:-1] + nxt          # word split with a hyphen
         else:
-            out = out + " " + nxt
+            out = _line_join(out, nxt, words, fixes)
     return out
 
 
-def autofix_book(raw_pages: list[str]) -> tuple[list[list[str]], FixLog]:
-    """raw_pages: OCR markdown per page. Returns paragraphs per page + log."""
+def autofix_book(raw_pages: list[str], known=None, seen=None) -> tuple[list[list[str]], FixLog]:
+    """raw_pages: OCR markdown per page. Returns paragraphs per page + log.
+    known: optional word -> bool (the dictionaries); without it broken words are only joined
+    when the second half starts with a vowel sign, and run-together words are not split.
+    seen: optional weaker word -> bool (Wikipedia forms), accepted for the joined result only."""
     log = FixLog()
     split = [telugu.normalize(p).split("\n") for p in raw_pages]
     headers = find_running_headers([[_strip_markdown_heading(l) for l in p] for p in split])
+    words = Words(known, seen=seen, counts=Counter(w for p in split for line in p for w in regex.findall(rf"[{TEL}]+", line)))
     pages = []
     for n, lines in enumerate(split, 1):
         kept = clean_page(lines, n, headers, log)
-        pages.append(to_paragraphs(kept))
+        fixes: list = []
+        paras = []
+        for para in to_paragraphs(kept, words, fixes):
+            if not is_figure_line(para) and not para.startswith("|"):   # pictures, tables as they are
+                para = split_glued(para, words, fixes)
+                tidy = tidy_punctuation(para)
+                if tidy != para:
+                    fixes.append(("punctuation_spacing", para[:40]))
+                para = tidy
+            paras.append(para)
+        for action, text in fixes:
+            log.add(n, action, text)
+        pages.append(paras)
 
     # Join a paragraph that runs over a page break.
     for n in range(len(pages) - 1):
@@ -126,9 +228,10 @@ def autofix_book(raw_pages: list[str]) -> tuple[list[list[str]], FixLog]:
             continue
         last, first = cur[-1], nxt[0]
         if (not last.rstrip().endswith(telugu.SENTENCE_END)
-                and not first.startswith("#")
+                and not first.startswith("#") and not last.startswith("#")   # never into a heading
+                and not is_figure_line(last) and not is_figure_line(first)
                 and "\n" not in last and "\n" not in first):
-            cur[-1] = last.rstrip("-") + ("" if last.endswith("-") else " ") + first
+            cur[-1] = last.rstrip("-") + first if last.endswith("-") else _line_join(last, first, words, [])
             nxt.pop(0)
             log.add(n + 1, "joined_across_pages", f"{last[-30:]} ⟶ {first[:30]}")
     return pages, log

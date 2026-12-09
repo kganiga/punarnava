@@ -1,0 +1,345 @@
+"""IndicOCR on CPU: the official pipeline code with GGUF models served by llama.cpp.
+
+Built with IndicOCR from Bodhan AI / AI4Bharat (Indic Open Model License v1.0).
+
+Two backends, picked by load() / PUNARNAVA_OCR_BACKEND:
+  1. "original" (default when downloaded): the official bodhan-ai/indic-ocr weights (PyTorch, fp32
+     on CPU), from the local Hugging Face cache or PUNARNAVA_INDICOCR_ORIGINAL. Most accurate;
+     ~200-320 s/page on an i7-10510U. Chosen as default for rare/old books.
+  2. "gguf": data/indicocr/ from scripts/setup_indicocr.py. Layout detector with the exact F32
+     weights in PyTorch; recognizer Q8_0 in llama-server. No login, ~2.5-3.7x faster, slightly
+     less accurate. Used automatically if the original is not downloaded.
+The layout/recognizer glue below follows Hansda/indic-ocr-GGUF's indic_ocr_gguf.py.
+"""
+import atexit
+import base64
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from io import BytesIO
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent.parent
+RECOGNIZER = "IndicBlockOCR-Q8_0.gguf"
+MMPROJ = "mmproj-IndicBlockOCR-Q8_0.gguf"
+LAYOUT = "IndicDocLayout-F32.gguf"
+
+
+def bundle_dir() -> Path:
+    return Path(os.environ.get("PUNARNAVA_INDICOCR", APP_DIR / "data" / "indicocr"))
+
+
+def is_installed() -> bool:
+    d = bundle_dir()
+    return all((d / f).exists() for f in (RECOGNIZER, MMPROJ, LAYOUT, "code/indic_ocr.py")) \
+        and _llama_server() is not None
+
+
+def _llama_server():
+    exe = bundle_dir() / "llama" / ("llama-server.exe" if os.name == "nt" else "llama-server")
+    return str(exe) if exe.exists() else shutil.which("llama-server")
+
+
+def _device() -> str:
+    import torch
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _original_snapshot():
+    p = os.environ.get("PUNARNAVA_INDICOCR_ORIGINAL")
+    if p:
+        return p
+    try:
+        from huggingface_hub import snapshot_download
+        return snapshot_download("bodhan-ai/indic-ocr", local_files_only=True)
+    except Exception:
+        return None
+
+
+def _add_path(p) -> None:
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+
+def load(backend: str = ""):
+    """Return a parser with .parse(image_path) -> dict, .close() and .backend.
+
+    Default: the original weights if downloaded, else the GGUF build. PUNARNAVA_OCR_BACKEND=gguf
+    or =original forces one (original then fails loudly if it is not downloaded)."""
+    backend = backend or os.environ.get("PUNARNAVA_OCR_BACKEND", "")
+    if backend in ("", "original"):
+        snap = _original_snapshot()
+        if snap:
+            return _OriginalParser(snap)
+        if backend == "original":
+            raise RuntimeError("Original IndicOCR weights not downloaded. See SETUP.md, 'Original weights'.")
+    if not is_installed():
+        raise RuntimeError(r"IndicOCR is not installed. Run:  .venv\Scripts\python scripts\setup_indicocr.py"
+                           if os.name == "nt" else "IndicOCR is not installed. Run: python scripts/setup_indicocr.py")
+    return GGUFParser(bundle_dir())
+
+
+def _detect_and_read(layout, ocr, image_path: str) -> dict:
+    """IndicOCR's two stages, then lines read twice by overlapping paragraph boxes removed."""
+    from .overlap import clean
+    found = layout.detect(image_path)
+    with _Preview(ocr, found, image_path):
+        page = ocr.run(image_path, found)
+    record = {**page.as_record(), "markdown": page.markdown}
+    clean(record["blocks"])
+    return record
+
+
+class _Preview:
+    """Live preview for the app: saves each block's text to <book>/live/<page>.json the moment the
+    recognizer returns it, so the page can be shown filling in while it is read.
+
+    It only watches. The recognizer gets exactly the batches it would get anyway (slices of its own
+    batch_size), so the page's text is unchanged; the final text still comes from the full pipeline
+    (overlap clean-up, preprocess, figures, proofreading). A failure here never stops the OCR.
+    """
+
+    def __init__(self, ocr, found, image_path: str):
+        img = Path(image_path)
+        self.path = img.parent.parent / "live" / f"{img.stem}.json" if img.parent.name == "images" else None
+        self.ocr, self.found, self.orders, self.texts = ocr, found, [], {}
+        self._saved = {}
+
+    def __enter__(self):
+        if not self.path:
+            return self
+        try:
+            self.path.parent.mkdir(exist_ok=True)
+            for old in self.path.parent.glob("*.json"):       # previews of earlier pages
+                if old != self.path:
+                    old.unlink(missing_ok=True)
+            backend = self.ocr.backend
+            self._saved["transcribe"] = (backend, backend.transcribe)
+            backend.transcribe = self._transcribe
+            import idp_recognizer
+            self._saved["build"] = (idp_recognizer, idp_recognizer.build_requests)
+            idp_recognizer.build_requests = self._build
+            self._write()
+        except Exception:
+            self.__exit__()
+        return self
+
+    def __exit__(self, *exc):
+        if "transcribe" in self._saved:
+            backend, fn = self._saved.pop("transcribe")
+            del backend.transcribe                        # back to the class's own method
+            if backend.transcribe != fn:
+                backend.transcribe = fn
+        if "build" in self._saved:
+            mod, fn = self._saved.pop("build")
+            mod.build_requests = fn
+        return False
+
+    def _build(self, *a, **k):
+        requests, orders = self._saved["build"][1](*a, **k)
+        self.orders = list(orders)
+        return requests, orders
+
+    def _transcribe(self, requests):
+        fn = self._saved["transcribe"][1]
+        step = max(1, int(getattr(self.ocr.backend, "batch_size", 1) or 1))
+        out = []
+        for i in range(0, len(requests), step):
+            got = fn(requests[i:i + step])
+            for j, t in enumerate(got):
+                if i + j < len(self.orders):
+                    self.texts[self.orders[i + j]] = t
+            out.extend(got)
+            self._write()
+        return out
+
+    def _write(self):
+        try:
+            blocks = [{"order": b.order, "label": b.label, "rect": [round(v, 1) for v in b.bbox_xyxy],
+                       "text": self.texts.get(b.order)}
+                      for b in getattr(self.found, "blocks", [])]
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"width": getattr(self.found, "width", 0),
+                                       "height": getattr(self.found, "height", 0),
+                                       "reading": [o for o in self.orders if o not in self.texts],
+                                       "blocks": blocks}, ensure_ascii=False), encoding="utf-8")
+            for _ in range(5):              # Windows refuses while the app is reading the old file
+                try:
+                    os.replace(tmp, self.path)
+                    break
+                except PermissionError:
+                    time.sleep(0.05)
+        except Exception:
+            pass
+
+
+def _fix_decoder(tokenizer) -> None:
+    """Current transformers loads IndicBlockOCR's tokenizer with a byte-level (GPT-2 style)
+    decoder, but its vocabulary is SentencePiece-style: '▁' for spaces and <0xNN> byte tokens.
+    Telugu decodes fine either way, but every Latin-1 character the model writes (©, °, ½, é...)
+    came out as a stray byte, i.e. '�'. Install the SentencePiece decoder the vocabulary needs."""
+    if getattr(tokenizer, "_punarnava_fixed", False):
+        return
+    from tokenizers import decoders
+    tokenizer.backend_tokenizer.decoder = decoders.Sequence(
+        [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()])
+    tokenizer._punarnava_fixed = True
+
+
+class _OriginalParser:
+    """The official pipeline with the official weights (transformers, fp32 on CPU)."""
+    backend = "original (official weights)"
+
+    def __init__(self, snap):
+        _add_path(snap)
+        from indic_ocr import IndicOCR
+        dev = _device()
+        self._p = IndicOCR.from_pretrained(snap, device=dev, table_format="markdown")
+        if dev == "cpu":    # CPUs without native bf16 (most laptops) run fp32 faster, and exactly
+            self._p._rec_cfg = self._p._rec_cfg.merged(dtype="float32")
+        # PUNARNAVA_OCR_BATCH=1 reads one block at a time, so the app can show each paragraph as
+        # it is read. Same text on the real test page (CER 0.06% both ways) but ~25% slower.
+        bs = os.environ.get("PUNARNAVA_OCR_BATCH", "")
+        if bs.isdigit() and int(bs) > 0:
+            self._p.recognizer.backend.batch_size = int(bs)
+
+    def parse(self, image_path: str) -> dict:
+        _fix_decoder(self._p.recognizer.backend.processor.tokenizer)
+        page = _detect_and_read(self._p.layout, self._p.recognizer, image_path)
+        # With current transformers, decoding this tokenizer leaves SentencePiece's word marker
+        # (U+2581) in place of spaces. Telugu text never contains it, so map it back.
+        for b in page.get("blocks", []):
+            if b.get("text"):
+                b["text"] = b["text"].replace("▁", " ")
+        page["markdown"] = page.get("markdown", "").replace("▁", " ")
+        return page
+
+    def close(self):
+        pass
+
+
+class _LlamaServer:
+    def __init__(self, d: Path, threads: int, model: Path | None = None, mmproj: Path | None = None,
+                 extra: list | None = None, log_name: str = "llama-server.log"):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.log = open(d / log_name, "w", encoding="utf-8", errors="replace")
+        if extra is None:          # IndicBlockOCR settings
+            extra = ["--ctx-size", "8192", "--image-min-tokens", "64", "--image-max-tokens", "2025"]
+        self.proc = subprocess.Popen(
+            [_llama_server(), "-m", str(model or d / RECOGNIZER), "--mmproj", str(mmproj or d / MMPROJ),
+             "--host", "127.0.0.1", "--port", str(self.port), "--parallel", "1", "-t", str(threads), *extra],
+            stdout=self.log, stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        atexit.register(self.close)
+        deadline = time.time() + 300
+        while True:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"llama-server exited ({self.proc.returncode}); see {d / log_name}")
+            try:
+                with urllib.request.urlopen(self.url + "/health", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                pass
+            if time.time() > deadline:
+                self.close()
+                raise RuntimeError(f"llama-server did not start; see {d / log_name}")
+            time.sleep(0.5)
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.log.close()
+
+
+class GGUFParser:
+    backend = "8-bit GGUF"
+
+    def __init__(self, d: Path, threads: int = 0):
+        _add_path(d / "code")
+        import gguf
+        import numpy as np
+        import torch
+        from transformers import AutoProcessor, PPDocLayoutV3Config
+        from idp_layout import IndicDocLayoutBackend
+        from idp_model_ppdoc import PPDocLayoutV3Trainable
+        from idp_offline import IndicBlockOCR, IndicDocLayout
+        from idp_types import CropConfig, DedupConfig, LayoutConfig, RecognizerConfig, TableFormat
+
+        threads = threads or int(os.environ.get("PUNARNAVA_THREADS", 0)) or max(1, (os.cpu_count() or 2) // 2)
+        torch.set_num_threads(threads)
+        device = _device()
+
+        class GGUFLayout(IndicDocLayoutBackend):
+            def __init__(self, path):
+                self.config = LayoutConfig(device=device)
+                self.dedup = DedupConfig()
+                reader = gguf.GGUFReader(str(path))
+                config = json.loads(str(reader.fields["indic_doclayout.hf_config"].contents()))
+                shapes = json.loads(str(reader.fields["indic_doclayout.tensor_shapes"].contents()))
+                state = {}
+                for t in reader.tensors:
+                    data = (gguf.quants.dequantize(t.data, t.tensor_type)
+                            if t.tensor_type == gguf.GGMLQuantizationType.Q8_0 else np.array(t.data))
+                    state[t.name] = torch.from_numpy(data.reshape(shapes[t.name]))
+                self.model, info = PPDocLayoutV3Trainable.from_pretrained(
+                    None, config=PPDocLayoutV3Config.from_dict(config), state_dict=state,
+                    output_loading_info=True)
+                for k in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
+                    if info.get(k):
+                        raise RuntimeError(f"IndicDocLayout {k}: {info[k]}")
+                self.model.requires_grad_(False).eval().to(device)
+
+        server = _LlamaServer(d, threads)
+        processor = AutoProcessor.from_pretrained(str(d / "code" / "processor"))
+        with urllib.request.urlopen(server.url + "/props", timeout=60) as r:
+            marker = json.load(r)["media_marker"]
+        rec_cfg = RecognizerConfig(table_format=TableFormat("markdown"))
+
+        class ServerRecognizer:
+            def _complete(self, item):
+                prompt = processor.apply_chat_template(
+                    [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": item.prompt}]}],
+                    add_generation_prompt=True, tokenize=False)
+                tag = "<|vision_start|><|image_pad|><|vision_end|>"
+                if prompt.count(tag) != 1:
+                    raise ValueError("Expected exactly one image in the chat template")
+                buf = BytesIO()
+                item.image.save(buf, format="PNG")
+                data = {"prompt": {"prompt_string": prompt.replace(tag, marker, 1),
+                                   "multimodal_data": [base64.b64encode(buf.getvalue()).decode("ascii")]},
+                        "temperature": 0, "repeat_penalty": 1, "n_predict": rec_cfg.max_tokens,
+                        "cache_prompt": False}
+                req = urllib.request.Request(server.url + "/completion", json.dumps(data).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=900) as r:
+                    return json.load(r)["content"].strip()
+
+            def transcribe(self, requests):
+                return [self._complete(it) for it in requests]
+
+            def close(self):
+                pass
+
+        self._server = server
+        self._layout = IndicDocLayout(backend=GGUFLayout(d / LAYOUT))
+        self._ocr = IndicBlockOCR(backend=ServerRecognizer(), config=rec_cfg,
+                                  dedup=DedupConfig(), crop=CropConfig())
+
+    def parse(self, image_path: str) -> dict:
+        return _detect_and_read(self._layout, self._ocr, image_path)
+
+    def close(self):
+        self._server.close()

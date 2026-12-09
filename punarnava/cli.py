@@ -4,7 +4,8 @@
   python -m punarnava autofix out/book1       # out/book1/text/*.md  -> clean/ + autofix_log.json
   python -m punarnava flag    out/book1        # clean/ -> flags.json (+ summary)
   python -m punarnava approve out/book1        # trust every unflagged word of this book
-  python -m punarnava publish out/book1 --title "..." --author "..."   # -> book.md, .epub, .pdf
+  python -m punarnava publish out/book1 --title "..." --author "..."   # -> book.pdf/.epub/.docx/.md/.txt
+  python -m punarnava figures out/book1      # crop pictures for pages OCR'd before figure support
   python -m punarnava score   ocr_page.md answer_key.md                # OCR accuracy (AER/WER)
 
 Book folder layout:
@@ -75,15 +76,21 @@ def cmd_approve(book: Path):
         print(f"{len(flagged)} flagged words were NOT approved; review them first.")
 
 
-def cmd_publish(book: Path, title: str, author: str, page_size: str):
-    md = publish.assemble(load_clean(book), title, author)
-    md_path = book / "book.md"
-    md_path.write_text(md, encoding="utf-8")
-    print("EPUB:", publish.to_epub(md_path, book / "book.epub"))
-    print("PDF: ", publish.to_pdf(md_path, book / "book.pdf", page_size))
+def cmd_publish(book: Path, title: str, author: str, page_size: str, glossary: bool = True):
+    r = publish.publish_all(book, load_clean(book), title, author, page_size=page_size,
+                            glossary=glossary, progress=lambda i, n, m: print(m))
+    for k in ("pdf", "epub", "docx", "md", "txt"):
+        if k in r:
+            print(f"{k.upper():5} {r[k]}")
+    print(f"PDF engine: {r.get('pdf_engine')}; glossary words: {r['glossary_words']}; "
+          f"missing glyphs: {' '.join(r.get('missing_glyphs') or []) or 'none'}")
 
 
 def main(argv=None):
+    import sys
+    for stream in (sys.stdout, sys.stderr):      # Windows consoles default to cp1252
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="punarnava")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("autofix", "flag", "approve"):
@@ -92,13 +99,16 @@ def main(argv=None):
     p.add_argument("book", type=Path)
     p.add_argument("--title", required=True)
     p.add_argument("--author", default="")
-    p.add_argument("--page-size", default="a5", help="a5 (book) or a4")
+    p.add_argument("--page-size", default="6x9", help="6x9 (print book, default), a5 or a4")
+    p.add_argument("--no-glossary", action="store_true", help="leave out the old-words glossary")
+    sub.add_parser("figures", help="crop pictures from pages OCR'd before figure support").add_argument("book", type=Path)
     o = sub.add_parser("ocr", help="PDF -> images/, json/, text/ (resumable)")
     o.add_argument("pdf", type=Path)
     o.add_argument("book", type=Path)
     o.add_argument("--pages", default="", help="e.g. 1-5,9 (default: all)")
-    o.add_argument("--dpi", type=int, default=300)
+    o.add_argument("--dpi", type=int, default=350)
     o.add_argument("--no-clean", action="store_true", help="skip denoise/deskew")
+    o.add_argument("--proofread", action="store_true", help="run the optional Gemma proofreader")
     sc = sub.add_parser("score", help="compare an OCR page with a hand-checked answer key")
     sc.add_argument("ocr", type=Path)
     sc.add_argument("truth", type=Path)
@@ -109,9 +119,13 @@ def main(argv=None):
         print(score.report(r))
     elif a.cmd == "ocr":
         from . import ocr
-        ocr.ocr_pdf(a.pdf, a.book, a.pages, a.dpi, clean=not a.no_clean)
+        ocr.ocr_pdf(a.pdf, a.book, a.pages, a.dpi, clean=not a.no_clean,
+                    proofread=True if a.proofread else None)
     elif a.cmd == "publish":
-        cmd_publish(a.book, a.title, a.author, a.page_size)
+        cmd_publish(a.book, a.title, a.author, a.page_size, not a.no_glossary)
+    elif a.cmd == "figures":
+        from . import figures
+        print(f"{figures.backfill(a.book)} pictures saved to {a.book / 'figures'}")
     else:
         {"autofix": cmd_autofix, "flag": cmd_flag, "approve": cmd_approve}[a.cmd](a.book)
 

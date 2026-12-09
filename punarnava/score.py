@@ -3,6 +3,8 @@
   python -m punarnava score out/book1/text/p0005.md tests/real_page/truth.md
 
 Metrics (lower is better):
+  CER  character error rate: Unicode code-point edits / code points in the answer key
+       (spaces ignored; the usual OCR "CER")
   AER  akshara error rate: edits needed / aksharas in the answer key (spaces ignored)
   WER  word error rate: word edits / words in the answer key
 Plus the list of words that differ, so you can see *what kind* of mistakes the OCR makes.
@@ -43,6 +45,8 @@ def score(ocr_text: str, truth_text: str, keep_joiners: bool = False) -> dict:
     tg = [g for g in telugu.graphemes(t) if not g.isspace()]
     ow, tw = o.split(), t.split()
     akshara_edits = _levenshtein(og, tg)
+    oc, tc = [c for c in o if not c.isspace()], [c for c in t if not c.isspace()]
+    char_edits = _levenshtein(oc, tc)
     word_edits = _levenshtein(ow, tw)
 
     diffs = []
@@ -51,6 +55,8 @@ def score(ocr_text: str, truth_text: str, keep_joiners: bool = False) -> dict:
         if op != "equal":
             diffs.append({"op": op, "truth": " ".join(tw[i1:i2]), "ocr": " ".join(ow[j1:j2])})
     return {
+        "chars": len(tc), "char_errors": char_edits,
+        "cer": round(char_edits / max(1, len(tc)), 4),
         "aksharas": len(tg), "words": len(tw),
         "akshara_errors": akshara_edits, "word_errors": word_edits,
         "aer": round(akshara_edits / max(1, len(tg)), 4),
@@ -61,7 +67,8 @@ def score(ocr_text: str, truth_text: str, keep_joiners: bool = False) -> dict:
 
 def report(s: dict, max_diffs: int = 40) -> str:
     lines = [
-        f"Aksharas: {s['aksharas']}   Words: {s['words']}",
+        f"Characters: {s['chars']}   Aksharas: {s['aksharas']}   Words: {s['words']}",
+        f"CER (character error rate): {s['cer']:.2%}  ({s['char_errors']} edits)",
         f"AER (akshara error rate): {s['aer']:.1%}  ({s['akshara_errors']} edits)",
         f"WER (word error rate):    {s['wer']:.1%}  ({s['word_errors']} words to fix)",
         "",

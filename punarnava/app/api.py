@@ -20,8 +20,9 @@ from pathlib import Path
 
 import regex
 
-from .. import autofix, flagging, publish, telugu
+from .. import autofix, bookmeta, flagging, publish, telugu, wordbox
 from ..dictionary import Dictionary, spellcheck
+from ..imageio import imread
 from ..lexicon import Lexicon
 
 WORD_EDGE = r"(?<![\w‌‍])({})(?![\w‌‍])"
@@ -63,6 +64,8 @@ class Job:
         self.message, self.error = "", ""
         self.log: list[str] = []
         self.stop = False
+        self.killed = False
+        self.proc = None            # the OCR worker process, while one runs
 
     def report(self, done, total, msg):
         self.done, self.total, self.message = done, total, msg
@@ -106,17 +109,91 @@ class Api:
                                              file_types=("PDF files (*.pdf)",))
         return res[0] if res else None
 
+    def suggest_metadata(self, pdf_path: str):
+        """Title/author guesses for a PDF about to be added: PDF metadata, then file name."""
+        src = Path((pdf_path or "").strip().strip('"'))
+        if not src.is_file() or src.suffix.lower() != ".pdf":
+            return None
+        return bookmeta.suggest(src)
+
+    def metadata_options(self, book_id: str):
+        """Guesses for a book already in the library, now including its OCR'd title page."""
+        d = self._book(book_id)
+        meta = _read_json(d / "book.json", {})
+        return bookmeta.suggest(d / "source.pdf", d, Path(meta.get("original", "")).name)
+
     def add_book(self, pdf_path: str, title: str, author: str = ""):
         src = Path(pdf_path.strip().strip('"'))
         if not src.is_file() or src.suffix.lower() != ".pdf":
             raise ValueError(f"Not a PDF file: {src}")
-        title = title.strip() or src.stem
+        if not title.strip():
+            title = bookmeta.suggest(src).get("title") or src.stem
         d = library_root() / _slug(title)
         d.mkdir(parents=True)
         shutil.copy2(src, d / "source.pdf")
         _write_json(d / "book.json", {"title": title, "author": author.strip(),
                                       "original": str(src), "created": time.time()})
         return self._summary(d)
+
+    # ---------------- page selection and printed numbering ----------------
+
+    def set_numbering(self, book_id: str, offset=None):
+        """printed page number = book page - offset (None: the book's own page numbers)."""
+        d = self._book(book_id)
+        meta = _read_json(d / "book.json", {})
+        if offset is None or offset == "":
+            meta.pop("page_offset", None)
+        else:
+            meta["page_offset"] = int(offset)
+        _write_json(d / "book.json", meta)
+        return self._summary(d)
+
+    def detect_numbering(self, book_id: str):
+        """Guess the offset from the page numbers OCR found printed on the pages."""
+        d = self._book(book_id)
+        votes, seen = {}, 0
+        digits = str.maketrans("౦౧౨౩౪౫౬౭౮౯", "0123456789")
+        for f in sorted((d / "json").glob("p[0-9][0-9][0-9][0-9].json")):
+            n = int(f.stem[1:])
+            for b in _read_json(f, {}).get("blocks", []):
+                if b.get("label") not in ("Page-number", "Folio", "Header", "Footer"):
+                    continue
+                t = (b.get("text") or "").translate(digits).strip()
+                if regex.fullmatch(r"[-–— ]*\d{1,4}[-–— ]*", t):
+                    seen += 1
+                    off = n - int(regex.sub(r"\D", "", t))
+                    votes[off] = votes.get(off, 0) + 1
+        if not votes:
+            return {"offset": None, "votes": 0, "seen": 0}
+        off, v = max(votes.items(), key=lambda kv: kv[1])
+        return {"offset": off if v >= 2 and v * 2 >= seen else None, "votes": v, "seen": seen}
+
+    def plan_pages(self, book_id: str, spec: str, printed: bool = False):
+        """Turn "1-5, 12, 20-30" (book pages, or printed numbers) into book pages and the PDF
+        scans to read. A two-page spread is one scan, so its other half comes along."""
+        from .. import ocr
+        d = self._book(book_id)
+        total = self._page_count(d)
+        off = _read_json(d / "book.json", {}).get("page_offset") if printed else None
+        want, bad = set(), []
+        for part in [x.strip() for x in regex.split(r"[,;\s]+", spec or "") if x.strip()]:
+            m = regex.fullmatch(r"(\d+)(?:\s*[-–]\s*(\d+))?", part)
+            if not m:
+                bad.append(part)
+                continue
+            a, b = int(m[1]), int(m[2] or m[1])
+            for x in range(min(a, b), max(a, b) + 1):
+                n = x + off if off is not None else x
+                if 1 <= n <= total:
+                    want.add(n)
+                else:
+                    bad.append(str(x))
+        plan = ocr.page_plan(d / "source.pdf", d)
+        scans = sorted({plan[n - 1][0] + 1 for n in want if n <= len(plan)})
+        along = sorted(n for n, (idx, _) in enumerate(plan, 1) if idx + 1 in scans and n not in want)
+        done = {int(f.stem[1:]) for f in (d / "json").glob("p[0-9][0-9][0-9][0-9].json")}
+        return {"pages": sorted(want), "scans": ",".join(map(str, scans)), "along": along,
+                "already": sorted(want & done), "bad": bad[:10], "total": total}
 
     def update_book(self, book_id: str, title: str, author: str):
         d = self._book(book_id)
@@ -129,9 +206,9 @@ class Api:
         cache = d / ".pages"
         if cache.exists():
             return int(cache.read_text())
-        try:
-            import fitz
-            n = fitz.open(str(d / "source.pdf")).page_count
+        try:                # book pages, not PDF pages: two-page spreads count as two
+            from .. import ocr
+            n = len(ocr.page_plan(d / "source.pdf", d))
         except Exception:
             n = len(list((d / "text").glob("p*.md")))
         cache.write_text(str(n))
@@ -144,6 +221,8 @@ class Api:
         open_flags = [f for f in flags if f["id"] not in review]
         return {
             "id": d.name, "title": meta.get("title", d.name), "author": meta.get("author", ""),
+            "page_offset": meta.get("page_offset"),
+            "picture_pages": meta.get("picture_pages", []),     # printed page = book page - page_offset
             "pages": self._page_count(d),
             "ocr_done": len(list((d / "json").glob("p*.json"))) or len(list((d / "text").glob("p*.md"))),
             "cleaned": (d / "clean").exists(),
@@ -154,6 +233,10 @@ class Api:
             "approved": (d / ".approved").exists(),
             "epub": (d / "book.epub").exists(),
             "pdf": (d / "book.pdf").exists(),
+            "docx": (d / "book.docx").exists(),
+            "txt": (d / "book.txt").exists(),
+            "md": (d / "book.md").exists(),
+            "figures": len(list((d / "figures").glob("*.png"))) if (d / "figures").exists() else 0,
             "busy": self.job.running and self.job.book == d.name,
         }
 
@@ -171,8 +254,41 @@ class Api:
         return self.job.snapshot()
 
     def stop_job(self):
+        """Stop after the page being read (nothing is lost)."""
         self.job.stop = True
+        if self.job.running and self.job.kind == "ocr" and self.job.book:
+            try:
+                (library_root() / self.job.book / ".stop").touch()
+            except OSError:
+                pass
         return True
+
+    def stop_now(self):
+        """Stop reading at once. The page being read is dropped and read again next time."""
+        proc = self.job.proc
+        self.job.stop = True
+        if not (self.job.running and proc and proc.poll() is None):
+            return False
+        self.job.killed = True
+        if os.name == "nt":       # the whole tree: the worker may have started llama-server
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            proc.kill()
+        return True
+
+    def delete_book(self, book_id: str):
+        """Move a book out of the library into <library>/../trash (it can be moved back)."""
+        d = self._book(book_id)
+        if self.job.running and self.job.book == book_id:
+            raise RuntimeError("This book is being worked on. Stop it first.")
+        trash = library_root().parent / "trash"
+        trash.mkdir(exist_ok=True)
+        dest = trash / d.name
+        if dest.exists():
+            dest = trash / f"{d.name}-{int(time.time())}"
+        shutil.move(str(d), str(dest))
+        return {"moved_to": str(dest)}
 
     def start_job(self, book_id: str, kind: str, options: dict | None = None):
         options = options or {}
@@ -197,19 +313,296 @@ class Api:
             self.job.running = False
 
     def _run_ocr(self, d: Path, o: dict):
+        """Reading runs in its own process (app/ocr_worker.py) so Stop now can end it at once."""
+        import sys
+        prefs = _read_json(_prefs_path(), {})
+        opts = {k: o[k] for k in ("pages", "dpi", "no_clean") if k in o}
+        opts["proofread"] = o.get("proofread", prefs.get("proofread"))
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        # "Paragraphs live": read one block at a time so the Live view fills in as it goes (slower)
+        if o.get("live_paragraphs", prefs.get("live_paragraphs")):
+            env["PUNARNAVA_OCR_BATCH"] = "1"
+        else:
+            env.pop("PUNARNAVA_OCR_BATCH", None)
+        (d / ".stop").unlink(missing_ok=True)
+        exe = Path(sys.executable)
+        if exe.stem.lower().startswith("pythonw") and (exe.parent / "python.exe").exists():
+            exe = exe.parent / "python.exe"            # pythonw has no stdout to report through
+        log = d / "ocr.log"
+        with open(log, "w", encoding="utf-8", errors="replace") as err:
+            proc = subprocess.Popen(
+                [str(exe), "-m", "punarnava.app.ocr_worker", str(d), json.dumps(opts)],
+                cwd=str(Path(__file__).resolve().parents[2]), env=env, stdout=subprocess.PIPE,
+                stderr=err, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.job.proc = proc
+            for line in proc.stdout:
+                try:
+                    m = json.loads(line.decode("utf-8"))
+                    self.job.report(m["done"], m["total"], m["msg"])
+                except (ValueError, KeyError):
+                    pass
+            rc = proc.wait()
+        self.job.proc = None
+        (d / ".stop").unlink(missing_ok=True)
+        made = self._picture_pages_auto(d)
+        self._finish_reread(d)
+        if made:
+            self.job.report(self.job.done, self.job.total,
+                            f"Kept as a picture, not text: page {', '.join(map(str, made))} "
+                            "(mostly artwork, like a cover). Undo in Read & compare.")
+        if self.job.killed:
+            self.job.report(self.job.done, self.job.total,
+                            "Stopped now. The page being read was dropped; it is read again when you continue.")
+        elif rc != 0:
+            tail = [ln for ln in log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            raise RuntimeError("Reading stopped with an error: " + (tail[-1] if tail else f"exit code {rc}"))
+
+    def reread(self, book_id: str, pages="all"):
+        """Read pages again with the current OCR (to pick up later fixes). pages: list of book
+        page numbers, or "all" for every page read so far. Their old files go to
+        <book>/previous/<time>/ first, so nothing is lost."""
         from .. import ocr
-        ocr.ocr_pdf(d / "source.pdf", d, pages=o.get("pages", ""), dpi=int(o.get("dpi", 300)),
-                    clean=not o.get("no_clean", False), progress=self.job.report,
-                    should_stop=lambda: self.job.stop)
+        d = self._book(book_id)
+        if self.job.running:
+            raise RuntimeError(f"Busy: {self.job.kind} is still running")
+        done = sorted(int(f.stem[1:]) for f in (d / "json").glob("p[0-9][0-9][0-9][0-9].json"))
+        targets = done if pages == "all" else sorted({int(n) for n in pages} & set(done))
+        if not targets:
+            raise ValueError("Those pages have not been read yet")
+        backup = d / "previous" / time.strftime("%Y%m%d-%H%M%S")
+        for n in targets:
+            for sub, ext in (("json", "json"), ("text", "md"), ("proofread", "json")):
+                f = d / sub / f"p{n:04d}.{ext}"
+                if f.exists():
+                    (backup / sub).mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(f), str(backup / sub / f.name))
+        timing = _read_json(d / "timing.json", [])
+        _write_json(d / "timing.json", [t for t in timing if t.get("page") not in targets])
+        _write_json(d / "reread.json", {"pages": targets, "backup": str(backup)})
+        plan = ocr.page_plan(d / "source.pdf", d)
+        scans = sorted({plan[n - 1][0] + 1 for n in targets if n <= len(plan)})
+        self.start_job(book_id, "ocr", {"pages": ",".join(map(str, scans))})
+        return {"pages": targets, "backup": str(backup)}
+
+    def _finish_reread(self, d: Path):
+        """After re-reading: give each new page its cleaned text and its own flags, leaving
+        every other page (and the review work on it) as it was."""
+        info = _read_json(d / "reread.json", None)
+        if not info:
+            return
+        left = [n for n in info["pages"] if not (d / "json" / f"p{n:04d}.json").exists()]
+        new = [n for n in info["pages"] if n not in left]
+        if left:
+            _write_json(d / "reread.json", {**info, "pages": left})
+        else:
+            (d / "reread.json").unlink(missing_ok=True)
+        if not new or not (d / "clean").exists():
+            return
+        texts = sorted((d / "text").glob("p*.md"))
+        cleaned, _ = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+        by_page = {int(f.stem[1:]): paras for f, paras in zip(texts, cleaned)}
+        for n in new:
+            if n in by_page:
+                (d / "clean" / f"p{n:04d}.md").write_text("\n\n".join(by_page[n]) + "\n", encoding="utf-8")
+        flags = _read_json(d / "flags.json", None)
+        if flags is None:
+            return
+        old = [f for f in flags.get("flags", []) if f["page"] in new]
+        review = _read_json(d / "review.json", {})
+        for f in old:
+            review.pop(f["id"], None)
+        _write_json(d / "review.json", review)
+        self.dic.ready.wait(timeout=60)
+        pages = self._clean_pages(d)
+        fresh = flagging.flag_book(pages, Lexicon(), self.dic)
+        keep = [f for f in flags.get("flags", []) if f["page"] not in new]
+        add = [f for f in flagging.to_json(fresh) if f["page"] in new]
+        _write_json(d / "flags.json", {"summary": flagging.summary(fresh, pages),
+                                       "flags": sorted(keep + add, key=lambda f: (f["page"], f["para"], f["start"]))})
+        self.job.report(self.job.done, self.job.total,
+                        f"Re-read {len(new)} page(s): cleaned again and checked for words to review.")
+
+    # ---------------- picture pages (covers, plates) ----------------
+
+    PICTURE_SHARE = 0.6      # a figure covering this much of the page makes it a picture page
+
+    def _picture_pages_auto(self, d: Path) -> list[int]:
+        meta = _read_json(d / "book.json", {})
+        keep_text = set(meta.get("text_pages", []))
+        made = []
+        for f in sorted((d / "json").glob("p[0-9][0-9][0-9][0-9].json")):
+            n = int(f.stem[1:])
+            if n in keep_text:
+                continue
+            page = _read_json(f, {})
+            if page.get("picture_page"):
+                continue
+            area = (page.get("width") or 0) * (page.get("height") or 0)
+            figs = [b.get("bbox_xyxy") for b in page.get("blocks", [])
+                    if b.get("label") in ("Image", "Diagram", "Chart") and b.get("bbox_xyxy")]
+            big = max(((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in figs), default=0)
+            if area and big >= self.PICTURE_SHARE * area:
+                try:
+                    self._make_picture_page(d, n)
+                    made.append(n)
+                except Exception as e:          # never let this spoil a reading run
+                    self.job.log.append(f"Page {n} could not be kept as a picture: {e}")
+        return made
+
+    def _make_picture_page(self, d: Path, n: int):
+        """Store page n as one picture (in colour) instead of text."""
+        import fitz
+        from .. import figures, ocr, spread
+        from ..imageio import imwrite
+        name = f"p{n:04d}"
+        plan = ocr.page_plan(d / "source.pdf", d)
+        idx, part = plan[n - 1]
+        with fitz.open(str(d / "source.pdf")) as doc:
+            img = ocr._page_image(doc, idx, 200)
+        if part:
+            img = spread.split(img)[0 if part == "L" else 1]
+        (d / "figures").mkdir(exist_ok=True)
+        rel = f"figures/{name}_page.png"
+        imwrite(d / rel, img)
+        backup = d / "previous" / time.strftime("%Y%m%d-%H%M%S")
+        for sub, ext in (("json", "json"), ("text", "md"), ("clean", "md")):
+            f = d / sub / f"{name}.{ext}"
+            if f.exists():
+                (backup / sub).mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, backup / sub / f.name)
+        md = figures.figure_line(rel) + "\n"
+        old = _read_json(d / "json" / f"{name}.json", {})
+        (d / "text").mkdir(exist_ok=True)
+        (d / "text" / f"{name}.md").write_text(md, encoding="utf-8")
+        if (d / "clean").exists():
+            (d / "clean" / f"{name}.md").write_text(md, encoding="utf-8")
+            # auto-clean may have moved text across the page break (a heading continued on the
+            # next page): clean the next page again from its raw text, now without this one
+            nxt = d / "text" / f"p{n + 1:04d}.md"
+            if nxt.exists() and (d / "clean" / nxt.name).exists():
+                texts = sorted((d / "text").glob("p*.md"))
+                texts[texts.index(d / "text" / f"{name}.md")].write_text(md, encoding="utf-8")
+                cleaned, _ = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+                for f, paras in zip(texts, cleaned):
+                    if f.name == nxt.name:
+                        self._write_clean(d, int(f.stem[1:]), paras)
+        _write_json(d / "json" / f"{name}.json",
+                    {"image": old.get("image", ""), "width": img.shape[1], "height": img.shape[0],
+                     "blocks": [], "markdown": md, "figures": [rel], "picture_page": True})
+        flags = _read_json(d / "flags.json", None)
+        if flags:
+            gone = {f["id"] for f in flags.get("flags", []) if f["page"] == n}
+            flags["flags"] = [f for f in flags["flags"] if f["id"] not in gone]
+            _write_json(d / "flags.json", flags)
+            review = _read_json(d / "review.json", {})
+            _write_json(d / "review.json", {k: v for k, v in review.items() if k not in gone})
+        meta = _read_json(d / "book.json", {})
+        meta["picture_pages"] = sorted(set(meta.get("picture_pages", [])) | {n})
+        meta["text_pages"] = [x for x in meta.get("text_pages", []) if x != n]
+        _write_json(d / "book.json", meta)
+
+    def set_picture_page(self, book_id: str, page: int, picture: bool = True):
+        """picture=True: keep page as an image only (no text). False: read it as text again."""
+        d = self._book(book_id)
+        if self.job.running:
+            raise RuntimeError(f"Busy: {self.job.kind} is still running")
+        page = int(page)
+        if picture:
+            self._make_picture_page(d, page)
+            return self._summary(d)
+        meta = _read_json(d / "book.json", {})
+        meta["picture_pages"] = [x for x in meta.get("picture_pages", []) if x != page]
+        meta["text_pages"] = sorted(set(meta.get("text_pages", [])) | {page})
+        _write_json(d / "book.json", meta)
+        return self.reread(book_id, [page])
+
+    # ---------------- skip review ----------------
+
+    def skip_review(self, book_id: str, scope="all"):
+        """Close open review items without changing text. scope: "all", "low" (keep the
+        high-priority ones), or a page number. Skipped words are not taught to the lexicon."""
+        d = self._book(book_id)
+        flags = _read_json(d / "flags.json", {}).get("flags", [])
+        review = _read_json(d / "review.json", {})
+        now = time.time()
+        n = 0
+        for f in flags:
+            if f["id"] in review:
+                continue
+            if scope == "low" and f["priority"] != "low":
+                continue
+            if scope == "wiki" and not _wiki_only(f):
+                continue
+            if scope not in ("all", "low", "wiki") and f["page"] != int(scope):
+                continue
+            review[f["id"]] = {"action": "skip", "value": "", "t": now, "bulk": True}
+            n += 1
+        _write_json(d / "review.json", review)
+        return {"skipped": n, "summary": self._summary(d)}
+
+    def skip_counts(self, book_id: str):
+        """How many open words each Skip choice would close."""
+        d = self._book(book_id)
+        flags = _read_json(d / "flags.json", {}).get("flags", [])
+        review = _read_json(d / "review.json", {})
+        open_ = [f for f in flags if f["id"] not in review]
+        return {"all": len(open_), "low": sum(f["priority"] == "low" for f in open_),
+                "wiki": sum(1 for f in open_ if _wiki_only(f))}
+
+    def unskip_review(self, book_id: str):
+        """Reopen every item closed by skip_review."""
+        d = self._book(book_id)
+        review = _read_json(d / "review.json", {})
+        keep = {k: v for k, v in review.items() if not v.get("bulk")}
+        _write_json(d / "review.json", keep)
+        return {"reopened": len(review) - len(keep), "summary": self._summary(d)}
+
+    def replace_word(self, book_id: str, page: int, para: int, start: int, word: str, value: str):
+        """Read & compare: replace one word with a dictionary suggestion, in the text shown."""
+        d = self._book(book_id)
+        f = _text_files(d)[page - 1]
+        text = f.read_text(encoding="utf-8")
+        spans, pos = [], 0         # paragraphs exactly as compare() splits them (blank lines)
+        for m in regex.finditer(r"\n[ \t]*\n\s*", text + "\n\n"):
+            chunk = text[pos:m.start()]
+            if chunk.strip():
+                spans.append((pos + len(chunk) - len(chunk.lstrip()), pos + len(chunk.rstrip())))
+            pos = m.end()
+        a, b = spans[para]
+        p = text[a:b]
+        if p[start:start + len(word)] == word:
+            s = start
+        else:
+            hits = [m.start(1) for m in regex.finditer(WORD_EDGE.format(regex.escape(word)), p)]
+            if not hits:
+                raise ValueError("The word is no longer in this paragraph")
+            s = min(hits, key=lambda h: abs(h - start))
+        value = unicodedata.normalize("NFC", value.strip())
+        new = text[:a] + p[:s] + value + p[s + len(word):] + text[b:]
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(new, encoding="utf-8")
+        tmp.replace(f)
+        return {"page": page, "para": para, "start": s, "old": word, "new": value}
+
+    def _known_word(self, w: str) -> bool:
+        """For auto-clean's line joins: a word list, or a known stem + ending."""
+        lex = self.dic.lex
+        return lex.known(w) or any(lex.known(st) for st in telugu.stems(w))
 
     def _clean_pages(self, d: Path) -> list[list[str]]:
-        files = sorted((d / "clean").glob("p*.md"))
-        return [[p.strip() for p in f.read_text(encoding="utf-8").split("\n\n") if p.strip()]
-                for f in files]
+        """Paragraphs per page; list index = book page - 1. A page not read yet (chosen pages
+        can leave gaps) is an empty list, so page numbers never shift."""
+        files = sorted((d / "clean").glob("p[0-9][0-9][0-9][0-9].md"))
+        if not files:
+            return []
+        out = [[] for _ in range(int(files[-1].stem[1:]))]
+        for f in files:
+            out[int(f.stem[1:]) - 1] = [p.strip() for p in f.read_text(encoding="utf-8").split("\n\n")
+                                        if p.strip()]
+        return out
 
     def _write_clean(self, d: Path, page_no: int, paras: list[str]):
-        f = sorted((d / "clean").glob("p*.md"))[page_no - 1]
-        f.write_text("\n\n".join(paras) + "\n", encoding="utf-8")
+        (d / "clean" / f"p{page_no:04d}.md").write_text("\n\n".join(paras) + "\n", encoding="utf-8")
 
     def _run_autofix(self, d: Path, o: dict):
         files = sorted((d / "text").glob("p*.md"))
@@ -219,7 +612,7 @@ class Api:
             raise RuntimeError("Already cleaned. Re-running would discard review fixes; "
                                "confirm overwrite in the app.")
         self.job.report(0, 1, f"Cleaning {len(files)} pages...")
-        pages, log = autofix.autofix_book([f.read_text(encoding="utf-8") for f in files])
+        pages, log = autofix.autofix_book([f.read_text(encoding="utf-8") for f in files], self._known_word, _wiki_has)
         shutil.rmtree(d / "clean", ignore_errors=True)
         (d / "clean").mkdir()
         for f, paras in zip(files, pages):
@@ -247,7 +640,8 @@ class Api:
         pages = self._clean_pages(d)
         review = _read_json(d / "review.json", {})
         flags = _read_json(d / "flags.json", {}).get("flags", [])
-        still_open = {f["word"] for f in flags if f["id"] not in review}
+        still_open = {f["word"] for f in flags
+                      if f["id"] not in review or review[f["id"]].get("action") == "skip"}
         words = {w for paras in pages for p in paras for w in telugu.words(p)} - still_open
         added = self.dic.add_approved(words)
         (d / ".approved").write_text(str(len(added)))
@@ -258,16 +652,20 @@ class Api:
         pages = self._clean_pages(d)
         if not pages:
             raise RuntimeError("Nothing to publish yet")
-        md = publish.assemble(pages, meta.get("title", ""), meta.get("author", ""))
-        (d / "book.md").write_text(md, encoding="utf-8")
-        steps = [s for s in ("epub", "pdf") if o.get(s, True)]
-        for i, s in enumerate(steps):
-            self.job.report(i, len(steps), f"Making {s.upper()}...")
-            if s == "epub":
-                publish.to_epub(d / "book.md", d / "book.epub")
-            else:
-                publish.to_pdf(d / "book.md", d / "book.pdf", o.get("page_size", "a5"))
-        self.job.report(len(steps), len(steps), "Published: " + ", ".join(s.upper() for s in steps))
+        formats = [f for f in ("pdf", "epub", "docx", "md", "txt") if o.get(f, True)]
+        pages = [p for p in pages if p]          # pages not read yet leave no blank page
+        r = publish.publish_all(d, pages, meta.get("title", ""), meta.get("author", ""), formats,
+                                o.get("page_size", publish.DEFAULT_PAGE), o.get("glossary", True),
+                                self.dic, self.job.report)
+        note = f"Published: {', '.join(f.upper() for f in formats)}"
+        if "pdf" in formats:
+            note += f" (PDF by {r['pdf_engine']})"
+        if r.get("glossary_words"):
+            note += f"; glossary of {r['glossary_words']} old words"
+        if r.get("missing_glyphs"):
+            note += f". Font has no glyph for: {' '.join(r['missing_glyphs'])}"
+        _write_json(d / "publish.json", {k: str(v) for k, v in r.items()})
+        self.job.report(1, 1, note)
 
     # ---------------- review ----------------
 
@@ -291,9 +689,52 @@ class Api:
         pages = self._clean_pages(d)
         para = pages[f["page"] - 1][f["para"]] if f["para"] < len(pages[f["page"] - 1]) else ""
         counts = _book_counts(self, d)
-        return f | {"paragraph": para, "crop": self._crop(d, f, para),
+        scan = self._scan(d, f["page"], f["word"], para, f["start"])
+        stem = f"p{f['page']:04d}"
+        proof = _read_json(d / "proofread" / f"{stem}.json", {}).get("changes", []) if stem else []
+        proof = [c for c in proof if c.get("old") and (c["old"] in para or c.get("new", "") in para)]
+        return f | {"paragraph": para, "proofread": proof, "crop": scan["crop"] if scan else None, "scan": scan,
+                    "count": sum(x["word"] == f["word"] for x in flags.values()),
                     "tokens": spellcheck(para, self.dic, counts) if para else [],
                     "lookup": self.dic.lookup(f["word"], counts)}
+
+    def _scan(self, d: Path, page: int, word: str, para: str, start: int = -1, pad: int = 40,
+              have=None):
+        """Crop of the scan around the block holding the word, with the word's box.
+
+        Coordinates are page-image pixels; `rect` is the crop's place on the page, so the UI
+        can draw the word box on the crop or on the whole page."""
+        def blocks_of(n):
+            return _read_json(d / "json" / f"p{n:04d}.json", {}).get("blocks", [])
+
+        page_no = page                                    # a paragraph may continue on the next page
+        if not wordbox.pick_block(blocks_of(page), word, para)[1] and                 wordbox.pick_block(blocks_of(page + 1), word, para)[1]:
+            page_no = page + 1
+        img_path = d / "images" / f"p{page_no:04d}.png"
+        img = imread(img_path) if img_path.exists() else None
+        if img is None:
+            return None
+        loc = wordbox.locate(img, blocks_of(page_no), word, para, start)
+        H, W = img.shape[:2]
+        if loc:
+            x0, y0, x1, y1 = loc["block"]
+            rect = [max(0, x0 - pad), max(0, y0 - pad), min(W, x1 + pad), min(H, y1 + pad)]
+        else:
+            rect = [0, 0, W, H]
+        return {"page": page_no, "size": [W, H], "rect": rect,
+                "box": loc["box"] if loc else None, "line": loc["line"] if loc else None,
+                "exact": bool(loc and loc["exact"]),
+                "crop": None if have is True or have == rect else _encode_img(img[rect[1]:rect[3], rect[0]:rect[2]])}
+
+    def word_box(self, book_id: str, page: int, para: int, start: int, word: str, have=None):
+        """Box of any word of a paragraph (clicked in review or compare). `have`: the crop rect
+        the UI already shows (the image is not resent if it is unchanged), or true for no image."""
+        d = self._book(book_id)
+        files = [f for f in _text_files(d) if f.stem == f"p{page:04d}"]   # clean text, else raw
+        paras = [p.strip() for p in files[0].read_text(encoding="utf-8").split("\n\n")
+                 if p.strip()] if files else []
+        text = paras[para] if 0 <= para < len(paras) else ""
+        return self._scan(d, page, word, text, start, have=have)
 
     def _crop(self, d: Path, f: dict, para: str):
         """Crop of the scan around the block containing the word (falls back to the page)."""
@@ -343,7 +784,7 @@ class Api:
             lex.add_correction(word, value)
             self.dic.add_approved([w for w in value.split() if w])
         elif action == "skip":
-            targets = [f]
+            targets = [x for x in flags if x["word"] == word] if all_occurrences else [f]
         else:
             raise ValueError(action)
 
@@ -351,13 +792,16 @@ class Api:
             if t["id"] not in review or t["id"] == flag_id:
                 review[t["id"]] = {"action": action, "value": value, "t": time.time()}
         _write_json(d / "review.json", review)
-        return {"decided": len(targets), "summary": self._summary(d)}
+        ids = [t["id"] for t in targets if review[t["id"]]["action"] == action]
+        return {"decided": len(targets), "ids": ids, "summary": self._summary(d)}
 
-    def review_undo(self, book_id: str, flag_id: str):
-        """Reopen a decision (text fixes stay; edit the paragraph to change them)."""
+    def review_undo(self, book_id: str, flag_id, *more):
+        """Reopen decisions (one id or a list). Text fixes stay; the UI restores the paragraph."""
         d = self._book(book_id)
         review = _read_json(d / "review.json", {})
-        review.pop(flag_id, None)
+        ids = (flag_id if isinstance(flag_id, list) else [flag_id]) + list(more)
+        for i in ids:
+            review.pop(i, None)
         _write_json(d / "review.json", review)
         return True
 
@@ -413,9 +857,20 @@ class Api:
         return _encode_crop(p, None) if p.exists() else None
 
 
+def _encode_img(img, max_w: int = 1400) -> str | None:
+    import cv2
+    if img is None or not img.size:
+        return None
+    if img.shape[1] > max_w:
+        scale = max_w / img.shape[1]
+        img = cv2.resize(img, (max_w, max(1, int(img.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".png", img)
+    return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode() if ok else None
+
+
 def _encode_crop(img_path: Path, bbox, max_w: int = 1400) -> str:
     import cv2
-    img = cv2.imread(str(img_path))
+    img = imread(img_path)
     if img is None:
         return None
     if bbox:
@@ -431,6 +886,16 @@ def _encode_crop(img_path: Path, bbox, max_w: int = 1400) -> str:
 
 
 # ---------------- rich UI endpoints ----------------
+
+def _wiki_only(f: dict) -> bool:
+    """A low-priority "not in dictionary" word that Telugu Wikipedia does use."""
+    return f["priority"] == "low" and f["reason"] in ("unknown_rare", "weak_spelling") and _wiki_has(f["word"])
+
+
+def _wiki_has(w: str) -> bool:
+    from .. import corpus
+    return bool(corpus.has(w))
+
 
 def _text_files(d: Path) -> list[Path]:
     files = sorted((d / "clean").glob("p*.md"))
@@ -453,7 +918,7 @@ def _book_counts(api: "Api", d: Path) -> dict:
 
 def _thumb(img_path: Path, width: int):
     import cv2
-    img = cv2.imread(str(img_path))
+    img = imread(img_path)
     if img is None:
         return None
     h, w = img.shape[:2]
@@ -474,13 +939,20 @@ def _live(self, book_id: str, since: int = 0, since_reading: int = 0):
     out = {"pages": total_pages, "done": done, "timing": timing[-400:], "latest": latest,
            "job": self.job.snapshot(), "reading": None}
     if self.job.running and self.job.kind == "ocr" and self.job.book == book_id:
-        pending = [int(p.stem[1:]) for p in (d / "images").glob("p[0-9][0-9][0-9][0-9].png")
+        pending = [p for p in (d / "images").glob("p[0-9][0-9][0-9][0-9].png")
                    if not (d / "json" / f"{p.stem}.json").exists()]
-        if pending:
-            n = max(pending)
+        if pending:            # the page being read is the newest image without its text yet
+            n = int(max(pending, key=lambda p: p.stat().st_mtime).stem[1:])
             out["reading"] = n
+            img = d / "images" / f"p{n:04d}.png"
+            out["reading_since"] = img.stat().st_mtime if img.exists() else None
+            out["now"] = time.time()
             if n != since_reading:
-                out["reading_image"] = _thumb(d / "images" / f"p{n:04d}.png", 520)
+                out["reading_image"] = _thumb(img, 360)
+            # blocks found on the page, each with its text once the recognizer has read it
+            preview = _read_json(d / "live" / f"p{n:04d}.json", None)
+            if preview:
+                out["reading_blocks"] = preview
     if latest and latest != since:
         tf = d / "text" / f"p{latest:04d}.md"
         out["latest_text"] = tf.read_text(encoding="utf-8")[:2500] if tf.exists() else ""
@@ -525,25 +997,63 @@ def _spellcheck(self, book_id: str, page: int, para: int):
     return {"text": text, "tokens": spellcheck(text, self.dic, _book_counts(self, d))}
 
 
-def _compare(self, book_id: str, page: int):
-    """Read & compare: scan beside the (clean) text, with dictionary status per word."""
+def _compare(self, book_id: str, page: int, by_number: bool = False):
+    """Read & compare: scan beside the (clean) text, with dictionary status per word.
+
+    `page` is a position in the list of read pages (the slider), or with by_number=True the
+    book page number itself (the live view, where pages can finish out of order)."""
     d = self._book(book_id)
     files = _text_files(d)
+    if by_number:
+        pos = [i for i, f in enumerate(files) if f.stem == f"p{page:04d}"]
+        page = pos[0] + 1 if pos else page
     n = max(1, min(page, len(files))) if files else 0
     out = {"page": n, "pages": len(files), "paragraphs": [], "flags": []}
     if not n:
         return out
+    out["number"] = int(files[n - 1].stem[1:])
     counts = _book_counts(self, d)
     text = files[n - 1].read_text(encoding="utf-8")
+    from ..figures import figure_path
     for p in [p.strip() for p in text.split("\n\n") if p.strip()]:
+        fig = figure_path(p)
+        if fig:                                    # a cropped picture: show it, no spellcheck
+            out["paragraphs"].append({"text": p, "tokens": [], "figure": _thumb(d / fig, 700)
+                                      if (d / fig).exists() else None})
+            continue
         out["paragraphs"].append({"text": p, "tokens": spellcheck(p, self.dic, counts)})
+    out["proofread"] = _read_json(d / "proofread" / f"{files[n - 1].stem}.json", None)
     out["flags"] = [f for f in _read_json(d / "flags.json", {}).get("flags", []) if f["page"] == n]
     review = _read_json(d / "review.json", {})
     for f in out["flags"]:
         f["decision"] = review.get(f["id"])
     ip = d / "images" / f"{files[n - 1].stem}.png"
     out["image"] = _thumb(ip, 1100) if ip.exists() else None
+    page_json = _read_json(d / "json" / f"{files[n - 1].stem}.json", {})
+    blocks = page_json.get("blocks", [])
+    out["size"] = [page_json.get("width"), page_json.get("height")]
+    out["blocks"] = [{"rect": b["bbox_xyxy"], "label": b.get("label", "")} for b in blocks
+                     if b.get("bbox_xyxy")]
+    with_box = [b for b in blocks if b.get("bbox_xyxy")]
+    out["para_blocks"] = wordbox.match_paragraphs([p["text"] for p in out["paragraphs"]], with_box)
+    out["raw"] = not (d / "clean").exists()
     return out
+
+
+def _prefs_path() -> Path:
+    return library_root().parent / "prefs.json"
+
+
+def _prefs(self):
+    """UI preferences (the desktop window does not keep browser storage between runs)."""
+    return _read_json(_prefs_path(), {})
+
+
+def _set_pref(self, key: str, value):
+    p = _read_json(_prefs_path(), {})
+    p[key] = value
+    _write_json(_prefs_path(), p)
+    return p
 
 
 def _lexicon(self, limit: int = 200):
@@ -567,3 +1077,5 @@ Api.spellcheck = _spellcheck
 Api.compare = _compare
 Api.lexicon = _lexicon
 Api.approve_word = _approve_word
+Api.prefs = _prefs
+Api.set_pref = _set_pref

@@ -10,6 +10,7 @@ import argparse
 import json
 import mimetypes
 import secrets
+import sys
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +20,8 @@ from .api import Api
 
 UI = Path(__file__).resolve().parent / "ui"
 FONTS = Path(__file__).resolve().parent.parent.parent / "fonts"
+ICON = Path(__file__).resolve().parent.parent.parent / "scripts" / "punarnava.ico"
+APP_ID = "Punarnava.Desktop"
 
 
 def make_server(api: Api, token: str, port: int = 0) -> ThreadingHTTPServer:
@@ -40,7 +43,8 @@ def make_server(api: Api, token: str, port: int = 0) -> ThreadingHTTPServer:
             path = self.path.split("?")[0]
             if path in ("/", "/index.html"):
                 return self._send(200, (UI / "index.html").read_bytes(), "text/html; charset=utf-8")
-            static = {"/app.css": "text/css; charset=utf-8", "/app.js": "text/javascript; charset=utf-8"}
+            static = {"/app.css": "text/css; charset=utf-8", "/app.js": "text/javascript; charset=utf-8",
+                      "/icon.svg": "image/svg+xml"}
             if path in static:
                 return self._send(200, (UI / path[1:]).read_bytes(), static[path])
             if path.startswith("/fonts/"):
@@ -65,7 +69,32 @@ def make_server(api: Api, token: str, port: int = 0) -> ThreadingHTTPServer:
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
+def _log_when_windowless():
+    """Started by the desktop shortcut (pythonw.exe) there is no console: send output and
+    crash reports to <library>/app.log instead of losing them."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    import os
+    home = Path(os.environ.get("PUNARNAVA_HOME", Path.home() / "Punarnava"))
+    home.mkdir(parents=True, exist_ok=True)
+    log = open(home / "app.log", "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = log
+
+
+def _windows_app_id():
+    """Own taskbar identity on Windows, so the window shows Punarnava's icon instead of
+    being grouped under Python's."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
+
+
 def main(argv=None):
+    _log_when_windowless()
     ap = argparse.ArgumentParser(prog="punarnava.app")
     ap.add_argument("--browser", action="store_true", help="open in your browser instead of a window")
     ap.add_argument("--port", type=int, default=0)
@@ -91,9 +120,11 @@ def main(argv=None):
             pass
         return
 
-    api.window = webview.create_window("Punarnava · పునర్నవ", url, width=1280, height=860,
-                                       min_size=(960, 640))
-    webview.start()
+    _windows_app_id()
+    api.window = webview.create_window("Punarnava · పునర్నవ", url, width=1320, height=880,
+                                       min_size=(1024, 680), background_color="#f5efe3",
+                                       text_select=True)   # pywebview blocks selecting/copying text by default
+    webview.start(icon=str(ICON) if ICON.exists() else None)
 
 
 if __name__ == "__main__":

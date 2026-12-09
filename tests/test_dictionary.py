@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from punarnava import flagging, telugu
+from punarnava.imageio import imread
 from punarnava.dictionary import Dictionary, spellcheck
 from punarnava.lexicon import Lexicon
 
@@ -99,7 +100,7 @@ def test_native_image_extraction(app):
     api, b = app
     _run(api, b, "ocr", no_clean=True)
     import cv2
-    h, w = cv2.imread(str(api._book(b) / "images" / "p0001.png")).shape[:2]
+    h, w = imread(api._book(b) / "images" / "p0001.png").shape[:2]
     assert (w, h) == (2256, 2504)       # the scan's own pixels, not a 9000px render
 
 

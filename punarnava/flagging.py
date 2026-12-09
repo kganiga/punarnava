@@ -6,8 +6,11 @@ Reasons, strongest first:
   mixed_script   Telugu glued to Latin letters or ASCII digits
   near_frequent  rare in this book, but 1 akshara away from a frequent word
   junk_char      brackets/bars glued to Telugu or 4+ repeated aksharas (OCR debris)
+  other_script   letters of another Indic script (e.g. a stylised title read as Kannada)
   weak_spelling  only in the noisy subtitles list, a dictionary word is 1 akshara away (low)
   unknown_rare   not in any word list (nor a known stem + common ending), rare in the book
+  unpaired_quote a paragraph with an opening quotation mark and no closing one, or the reverse
+                 (OCR often misses the small opening mark); low priority, never changed by itself
 
 Words that are approved, in a base list, or frequent in this book are trusted.
 Frequent-in-book is what keeps 1900s spellings from flooding the review queue.
@@ -25,7 +28,10 @@ RARE = 2            # a word seen at most this often is suspicious if unknown
 CONTEXT = 30        # characters of context on each side
 
 
-HIGH = {"known_error", "bad_start", "mixed_script", "near_frequent", "junk_char"}
+HIGH = {"known_error", "bad_start", "mixed_script", "near_frequent", "junk_char", "other_script"}
+# Other Indic scripts (Devanagari .. Malayalam, minus Telugu): stylised titles are sometimes
+# read as Kannada etc. Such words have no Telugu letter, so without this they were never shown.
+OTHER_INDIC = regex.compile(r"[ऀ-௿ಀ-ൿ]")
 
 
 @dataclass
@@ -101,6 +107,13 @@ def flag_book(pages: list[list[str]], lex: Lexicon, dic=None) -> list[Flag]:
                     add(pg, pi, s, s + len(tok), tok, "junk_char",
                         [cleaned] if cleaned != tok and _known(cleaned, lex, counts) else [], text)
 
+            # 1b) quotation marks that do not pair up within the paragraph
+            opens, closes = text.count("“"), text.count("”")
+            if opens != closes:
+                lone = "”" if closes > opens else "“"
+                at = text.find(lone) if lone == "“" else text.rfind(lone)
+                add(pg, pi, at, at + 1, lone, "unpaired_quote", [], text)
+
             # 2) word by word.  \w in the `regex` module covers Telugu letters, signs and digits
             for m in regex.finditer(r"[\w‌‍]+", text):
                 word = m.group()
@@ -115,6 +128,8 @@ def flag_book(pages: list[list[str]], lex: Lexicon, dic=None) -> list[Flag]:
                     reason = "mixed_script"
                     stripped = regex.sub(r"[A-Za-z0-9]", "", word)
                     sugg = _repair(stripped, lex, counts, frequent)
+                elif OTHER_INDIC.search(word):
+                    reason = "other_script"
                 elif not any(telugu.is_telugu_char(c) for c in word):
                     continue      # pure Latin/digits: not our concern here
                 elif telugu.starts_with_mark(word):

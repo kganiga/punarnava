@@ -1,7 +1,7 @@
 """Stages 1-3: PDF -> page images -> IndicOCR -> per-page JSON + Markdown.
 
-IndicOCR (bodhan-ai/indic-ocr) ships its code inside the Hugging Face model repo,
-so we download the repo and import from it (as its model card shows).
+IndicOCR (bodhan-ai/indic-ocr) runs through punarnava/indicocr.py: the official pipeline code
+with GGUF models on llama.cpp (installed by scripts/setup_indicocr.py, no login needed).
 
 Output per page in the book folder:
   images/p0001.png   the image that was OCR'd (the review UI crops from this)
@@ -12,6 +12,8 @@ import json
 import sys
 import time
 from pathlib import Path
+
+from .imageio import imread, imwrite
 
 REPO_ID = "bodhan-ai/indic-ocr"
 
@@ -36,7 +38,7 @@ class DemoParser:
     def parse(self, image_path: str) -> dict:
         import cv2
         import numpy as np
-        img = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+        img = imread(image_path, cv2.IMREAD_GRAYSCALE)
         h, w = img.shape[:2]
         ink = np.where((img < 128).sum(axis=1) > 2)[0]          # rows that contain text
         top, bottom = (int(ink[0]), int(ink[-1])) if len(ink) else (0, h)
@@ -61,24 +63,47 @@ def load_model():
     import os
     if os.environ.get("PUNARNAVA_DEMO_OCR"):
         return DemoParser(os.environ["PUNARNAVA_DEMO_OCR"])
-    from huggingface_hub import snapshot_download
-    repo = snapshot_download(REPO_ID)
-    if repo not in sys.path:
-        sys.path.insert(0, repo)          # the code ships in the model repo
-    from indic_ocr import IndicOCR
-    return IndicOCR.from_pretrained(repo, table_format="markdown")
+    from . import indicocr                # CPU-friendly GGUF build, or the original if cached
+    return indicocr.load()
+
+
+HEADER_BAND = (0.16, 0.85)    # running headers/footers sit above/below these page fractions
+
+
+def is_running_header(b: dict, page: dict) -> bool:
+    """A 'Folio' block that is really a running header or footer: one line, in the top or
+    bottom band of the page. IndicDocLayout also labels imprint text on title/copyright pages
+    'Folio' (e.g. 'ప్రథమ ముద్రణ : నవంబర్ 2000' at 22% of the page height); that must be kept."""
+    h = page.get("height") or 0
+    if not h:
+        return True                         # no geometry: old behaviour, drop
+    if "\n" in (b.get("text") or "").strip():
+        return False                        # several lines: imprint text, not a header
+    y0, y1 = b["bbox_xyxy"][1], b["bbox_xyxy"][3]
+    mid = (y0 + y1) / 2 / h
+    return mid < HEADER_BAND[0] or mid > HEADER_BAND[1]
 
 
 def blocks_to_markdown(page: dict) -> str:
     """Reading-ordered Markdown from IndicOCR blocks; headings from layout labels."""
+    from .figures import figure_line
     out = []
     for b in sorted(page.get("blocks", []), key=lambda b: b.get("order", 0)):
+        if b.get("figure"):                     # cropped picture (figures.py): keep its place
+            out.append(figure_line(b["figure"]))
+            continue
         text = (b.get("text") or "").strip()
-        if not text or b.get("type") in SKIP_TYPES or b.get("label") in SKIP_LABELS:
+        if not text:
+            continue
+        if b.get("label") == "Folio" and not is_running_header(b, page):
+            pass       # imprint lines the layout model calls "Folio" (ప్రథమ ముద్రణ, వెల...): keep
+        elif b.get("type") in SKIP_TYPES or b.get("label") in SKIP_LABELS:
             continue
         prefix = HEADING_LABELS.get(b.get("label"))
-        if prefix and "\n" not in text:
-            out.append(f"{prefix} {text.lstrip('# ')}")
+        lines = [l.strip() for l in text.split("\n") if l.strip()]
+        if prefix and (len(lines) == 1 or (len(lines) <= 3 and len(text) <= 80)):
+            # a short title set on 2-3 lines (కాళికాలయం / (మొదటి భాగం)) is still one heading
+            out.append(f"{prefix} {' '.join(lines).lstrip('# ')}")
         else:
             out.append(text)
     return "\n\n".join(out) + "\n"
@@ -98,16 +123,19 @@ def _parse_pages(spec: str, total: int) -> list[int]:
 
 
 MAX_SIDE = 4200   # px; enough for OCR, keeps memory and cleanup time sane
+DPI = 350         # render resolution for PDF pages
 
 
-def _page_image(doc, idx: int, dpi: int):
-    """Page as a BGR image. A scanned page that is one embedded image is extracted at its
-    native resolution (no resampling, fast). Otherwise render at `dpi`, capped at MAX_SIDE."""
+def _page_image(doc, idx: int, dpi: int = DPI, native: bool = True):
+    """Page as a BGR image, rendered by PyMuPDF at `dpi` (capped at MAX_SIDE).
+
+    native=True: a scanned page that is one embedded image at least `dpi` is used at its own
+    resolution instead (rendering it would only resample the scan)."""
     import cv2
     import numpy as np
     page = doc[idx]
     imgs = page.get_images(full=True)
-    if len(imgs) == 1:
+    if native and len(imgs) == 1:
         try:
             info = doc.extract_image(imgs[0][0])
             arr = cv2.imdecode(np.frombuffer(info["image"], np.uint8), cv2.IMREAD_COLOR)
@@ -130,30 +158,16 @@ def _page_image(doc, idx: int, dpi: int):
 
 
 def _render(doc, idx: int, dpi: int, clean: bool):
-    import cv2
+    from . import preprocess
     img = _page_image(doc, idx, dpi)
-    if not clean:
-        return img
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    gray = cv2.fastNlMeansDenoising(gray, h=10)
-    return _deskew(gray)
+    return preprocess.clean(img)[0] if clean else img
 
 
-def _deskew(gray):
-    import cv2
-    import numpy as np
-    thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
-    coords = np.column_stack(np.where(thresh > 0))
-    if len(coords) < 500:
-        return gray
-    angle = cv2.minAreaRect(coords)[-1]
-    angle = angle - 90 if angle > 45 else angle
-    if abs(angle) < 0.3 or abs(angle) > 10:
-        return gray
-    h, w = gray.shape
-    m = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
-    return cv2.warpAffine(gray, m, (w, h), flags=cv2.INTER_CUBIC,
-                          borderMode=cv2.BORDER_REPLICATE)
+def _write_atomic(path: Path, text: str):
+    import os
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _write_image(path: Path, img):
@@ -161,64 +175,132 @@ def _write_image(path: Path, img):
     import os
     import cv2
     tmp = path.with_name(path.stem + ".tmp.png")
-    cv2.imwrite(str(tmp), img)
+    if not imwrite(tmp, img):
+        raise OSError(f"could not write {tmp}")
     os.replace(tmp, path)
 
 
-def ocr_pdf(pdf: Path, book: Path, pages: str = "", dpi: int = 300,
-            clean: bool = True, resume: bool = True, progress=None, should_stop=None):
+def page_plan(pdf: Path, book: Path | None = None) -> list[tuple[int, str]]:
+    """The book's pages in order: (pdf page index, part), part "" / "L" / "R" (see spread.py).
+
+    Saved as <book>/pages.json on first use, so page numbers never shift for a book that is
+    already (partly) OCR'd, even if detection rules change later."""
+    import fitz
+    from . import spread
+    saved = book / "pages.json" if book else None
+    if saved and saved.exists():
+        return [tuple(x) for x in json.loads(saved.read_text(encoding="utf-8"))]
+    done_before = book and any((book / "json").glob("p*.json"))
+    with fitz.open(str(pdf)) as doc:
+        if done_before:            # OCR'd before spreads existed: keep one image = one page
+            plan = [(i, "") for i in range(len(doc))]
+        else:
+            plan = spread.plan(doc)
+    if saved:
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(saved, json.dumps(plan))
+    return plan
+
+
+def ocr_pdf(pdf: Path, book: Path, pages: str = "", dpi: int = DPI,
+            clean: bool = True, resume: bool = True, progress=None, should_stop=None,
+            proofread: bool | None = None):
     """OCR a PDF into a book folder. Resumable: pages already done are skipped,
     so an overnight run that gets interrupted can simply be restarted.
 
+    Two-page spreads are split at the gutter into two book pages (left first), so book page
+    numbers can differ from PDF page numbers. `pages` selects PDF pages ("1-5,9").
+
     progress(done, total, message) is called after each step (used by the app);
     should_stop() lets the app cancel between pages.
+    proofread: run the optional Gemma proofreader (proofread.py); None = PUNARNAVA_PROOFREAD.
     """
     report = progress or (lambda done, total, msg: print(msg))
-    import cv2
     import fitz  # PyMuPDF
 
     for d in ("images", "json", "text"):
         (book / d).mkdir(parents=True, exist_ok=True)
+    plan = page_plan(pdf, book)
     doc = fitz.open(str(pdf))
-    todo = _parse_pages(pages, len(doc))
+    wanted = set(_parse_pages(pages, len(doc)))
+    todo = [(n, idx, part) for n, (idx, part) in enumerate(plan, 1) if idx in wanted]
     if resume:
-        todo = [i for i in todo if not (book / "json" / f"p{i + 1:04d}.json").exists()]
+        todo = [t for t in todo if not (book / "json" / f"p{t[0]:04d}.json").exists()]
     if not todo:
         report(1, 1, "All requested pages already done.")
         return
+    spreads = sum(1 for _, p in plan if p == "L")
+    if spreads:
+        report(0, len(todo), f"{spreads} two-page spreads found: splitting them, "
+                             f"{len(doc)} scans -> {len(plan)} book pages.")
 
-    report(0, len(todo), "Loading IndicOCR (first run downloads ~1.9 GB)...")
+    report(0, len(todo), "Loading IndicOCR...")
     t0 = time.time()
     parser = load_model()
-    report(0, len(todo), f"Model loaded in {time.time() - t0:.0f}s. {len(todo)} pages to do.")
+    report(0, len(todo), f"Model loaded in {time.time() - t0:.0f}s ({getattr(parser, 'backend', 'IndicOCR')}). "
+                        f"{len(todo)} pages to do.")
 
+    from . import proofread as pr
+    proof = None
+    if pr.enabled() if proofread is None else proofread:
+        report(0, len(todo), "Loading the proofreader (Gemma 4 E2B)...")
+        proof = pr.load()
+    try:
+        _ocr_pages(parser, doc, todo, book, dpi, clean, report, should_stop, proof)
+    finally:
+        getattr(parser, "close", lambda: None)()
+        if proof:
+            proof.close()
+
+
+def _ocr_pages(parser, doc, todo, book, dpi, clean, report, should_stop, proof=None):
+    from . import figures, preprocess, spread
     timing_path = book / "timing.json"
-    timing = json.loads(timing_path.read_text()) if timing_path.exists() else []
-    for n, idx in enumerate(todo, 1):
+    timing = json.loads(timing_path.read_text(encoding="utf-8")) if timing_path.exists() else []
+    cache = {}                                    # the other half of the spread being worked on
+    for n, (page_no, idx, part) in enumerate(todo, 1):
         if should_stop and should_stop():
             report(n - 1, len(todo), "Stopped. Run again to resume.")
             return
-        name = f"p{idx + 1:04d}"
+        name = f"p{page_no:04d}"
         img_path = book / "images" / f"{name}.png"
-        raw = _page_image(doc, idx, dpi)
+        if part:
+            if idx not in cache:
+                cache = {idx: spread.split(_page_image(doc, idx, dpi))}
+            raw = cache[idx][0 if part == "L" else 1]
+        else:
+            raw = _page_image(doc, idx, dpi)
         _write_image(img_path, raw)              # visible to the live monitor right away
-        if clean:
-            gray = cv2.fastNlMeansDenoising(cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY), h=10)
-            _write_image(img_path, _deskew(gray))
+        angle = 0.0
+        if clean:                                  # per half for spreads: each page has its own tilt
+            img, angle = preprocess.clean(raw)
+            _write_image(img_path, img)
 
         t = time.time()
         page = parser.parse(str(img_path))
         secs = time.time() - t
+        # Pictures: crop from the colour scan, turned by the same deskew angle so boxes match.
+        figures.extract(page, preprocess.rotate(raw, angle) if angle else raw, book, name)
+        proof_secs = None
+        if proof:
+            from .proofread import write_log
+            t = time.time()
+            write_log(book, name, proof.proofread_page(page, str(img_path)), time.time() - t)
+            proof_secs = round(time.time() - t, 1)
 
-        (book / "json" / f"{name}.json").write_text(
-            json.dumps(page, ensure_ascii=False, indent=1), encoding="utf-8")
+        # The JSON is the "page done" marker that resume checks, so it is written last and
+        # atomically: a run killed mid-write never leaves a half page that resume would skip.
         md = blocks_to_markdown(page) if page.get("blocks") else page.get("markdown", "")
-        (book / "text" / f"{name}.md").write_text(md, encoding="utf-8")
+        _write_atomic(book / "text" / f"{name}.md", md)
+        _write_atomic(book / "json" / f"{name}.json", json.dumps(page, ensure_ascii=False, indent=1))
 
-        timing.append({"page": idx + 1, "seconds": round(secs, 1), "chars": len(md)})
-        timing_path.write_text(json.dumps(timing, indent=1))
+        where = f"scan {idx + 1}{' ' + ('left' if part == 'L' else 'right') if part else ''}"
+        timing.append({"page": page_no, "scan": idx + 1, "part": part, "seconds": round(secs, 1),
+                       "chars": len(md), "deskew": angle, "figures": len(page.get("figures", [])),
+                       **({"proofread_seconds": proof_secs} if proof_secs is not None else {})})
+        _write_atomic(timing_path, json.dumps(timing, indent=1))
         left = (len(todo) - n) * secs / 60
-        report(n, len(todo), f"Page {idx + 1}: {secs:.1f}s, ~{left:.0f} min left")
+        report(n, len(todo), f"Page {page_no} ({where}): {secs:.1f}s, ~{left:.0f} min left")
 
     avg = sum(r["seconds"] for r in timing) / len(timing)
     report(len(todo), len(todo),

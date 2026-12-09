@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Punarnava: an open old book with a new shoot growing from its spine.
+       (Punarnava is also a herb that springs back after drying out.) -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#9b2c1f"/>
+  <!-- book -->
+  <path d="M128 206 C104 190 74 186 40 190 L40 106 C74 102 104 108 128 124 Z" fill="#fbf3e2"/>
+  <path d="M128 206 C152 190 182 186 216 190 L216 106 C182 102 152 108 128 124 Z" fill="#fbf3e2"/>
+  <path d="M128 124 L128 206" stroke="#c9b48f" stroke-width="3"/>
+  <g stroke="#b9a27a" stroke-width="5" stroke-linecap="round" opacity=".55">
+    <path d="M58 132 C78 130 96 132 112 138"/>
+    <path d="M58 152 C78 150 96 152 112 158"/>
+    <path d="M58 172 C78 170 94 171 106 175"/>
+    <path d="M144 138 C160 132 178 130 198 132"/>
+    <path d="M144 158 C160 152 178 150 198 152"/>
+    <path d="M150 175 C162 171 178 170 198 172"/>
+  </g>
+  <!-- new shoot -->
+  <path d="M128 124 C127 104 126 88 132 64" fill="none" stroke="#3f8a3c" stroke-width="8" stroke-linecap="round"/>
+  <path d="M128 100 C110 102 88 92 80 68 C104 64 122 76 128 100 Z" fill="#5da24a"/>
+  <path d="M130 84 C140 64 162 52 186 54 C180 80 158 92 130 84 Z" fill="#5da24a"/>
+  <circle cx="133" cy="58" r="10" fill="#f4a9c0" stroke="#fff3f6" stroke-width="3"/>
+</svg>

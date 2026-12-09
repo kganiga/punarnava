@@ -8,3 +8,9 @@ books/
 .DS_Store
 data/lexicon/base/
 .pytest_cache/
+data/indicocr/
+input/
+data/lexicon/te_wiki.u64
+data/TinyTeX/
+data/downloads/
+data/proofread/

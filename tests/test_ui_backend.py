@@ -209,3 +209,35 @@ def test_queue_reads_cleans_and_flags_books_in_order(api, tmp_path):  # noqa: F8
     assert rep[b]["state"] == "done" and rep[a]["pages_read"] == 2
     api.queue_remove(a)
     assert [it["book"] for it in api.queue_list()["items"]] == [b]
+
+
+def test_review_while_reading(api, tmp_path):  # noqa: F811
+    from test_app_api import _pdf, _run
+    b = api.add_book(str(_pdf(tmp_path)), "పరీక్ష", "")["id"]
+    _run(api, b, "ocr", dpi=80, pages="1-2")
+    s = api.book(b)
+    assert s["cleaned"] and s["flagged"]                    # words to review without any extra step
+    flags = api.review_list(b)
+    assert flags and {f["page"] for f in flags} <= {1, 2}
+    f = flags[0]
+    api.review_decide(b, f["id"], "approve")
+    d = api._book(b)
+    reviewed_text = (d / "clean" / f"p{f['page']:04d}.md").read_text(encoding="utf-8")
+    _run(api, b, "ocr", dpi=80)                             # the rest of the book
+    assert api.book(b)["ocr_done"] == 3
+    assert (d / "clean" / "p0003.md").exists()
+    assert (d / "clean" / f"p{f['page']:04d}.md").read_text(encoding="utf-8") == reviewed_text
+    assert f["id"] in json.loads((d / "review.json").read_text(encoding="utf-8"))   # decision kept
+    # once a decision exists, a full Clean needs the explicit overwrite again
+    api.start_job(b, "autofix", {})
+    while api.job_status()["running"]:
+        pass
+    assert "Already cleaned" in api.job_status()["error"]
+
+
+def test_review_while_reading_can_be_turned_off(api, tmp_path):  # noqa: F811
+    from test_app_api import _pdf, _run
+    api.set_pref("review_while_reading", False)
+    b = api.add_book(str(_pdf(tmp_path)), "పరీక్ష", "")["id"]
+    _run(api, b, "ocr", dpi=80, pages="1")
+    assert not api.book(b)["cleaned"]

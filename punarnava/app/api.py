@@ -476,15 +476,28 @@ class Api:
                 cwd=str(Path(__file__).resolve().parents[2]), env=env, stdout=subprocess.PIPE,
                 stderr=err, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.job.proc = proc
+            seen = len(list((d / "json").glob("p*.json")))
             for line in proc.stdout:
                 try:
                     m = json.loads(line.decode("utf-8"))
                     self.job.report(m["done"], m["total"], m["msg"])
                 except (ValueError, KeyError):
-                    pass
+                    continue
+                now = len(list((d / "json").glob("p*.json")))
+                if now != seen and _prefs(self).get("review_while_reading", True):
+                    seen = now
+                    try:
+                        self._review_while_reading(d)
+                    except Exception as e:      # never let this stop the reading
+                        self.job.log.append(f"Review while reading: {type(e).__name__}: {e}")
             rc = proc.wait()
         self.job.proc = None
         (d / ".stop").unlink(missing_ok=True)
+        if (d / ".interim").exists() and not (d / "reread.json").exists():
+            try:
+                self._review_while_reading(d, final=True)
+            except Exception as e:
+                self.job.log.append(f"Review while reading: {type(e).__name__}: {e}")
         made = self._picture_pages_auto(d)
         self._finish_reread(d)
         if made:
@@ -524,6 +537,65 @@ class Api:
         scans = sorted({plan[n - 1][0] + 1 for n in targets if n <= len(plan)})
         self.start_job(book_id, "ocr", {"pages": ",".join(map(str, scans))})
         return {"pages": targets, "backup": str(backup)}
+
+    def _review_while_reading(self, d: Path, final: bool = False):
+        """Proofread while the book is still being read: each page gets its cleaned text and its
+        words to review as soon as it is read, so Review can start at once. Pages already
+        reviewed are never touched. <book>/.interim marks this automatic cleaning, so a later
+        full Clean is allowed while no review decision exists. At the end of reading (final),
+        pages not reviewed yet are cleaned again with the whole book known (running headers,
+        paragraphs across pages), which a page-by-page clean cannot see."""
+        if (d / "reread.json").exists():
+            return                       # re-reading has its own way of updating pages
+        read = sorted(int(f.stem[1:]) for f in (d / "json").glob("p[0-9][0-9][0-9][0-9].json"))
+        if not read:
+            return
+        if not (d / "clean").exists():
+            if (d / "flags.json").exists() or (d / "review.json").exists():
+                return
+            (d / ".interim").write_text("auto")
+            self._clean_and_flag(d, read, fresh=True)
+            return
+        if not (d / ".interim").exists():
+            return                       # the user ran Clean themselves: leave it to them
+        have = {int(f.stem[1:]) for f in (d / "clean").glob("p[0-9][0-9][0-9][0-9].md")}
+        reviewed = {f["page"] for f in _read_json(d / "flags.json", {}).get("flags", [])
+                    if f["id"] in _read_json(d / "review.json", {})}
+        todo = [n for n in read if n not in reviewed] if final else [n for n in read if n not in have]
+        if todo:
+            self._clean_and_flag(d, todo)
+        if final:
+            self.job.report(self.job.done, self.job.total,
+                            f"Cleaned and checked {len(todo)} pages for words to review"
+                            + (f"; {len(reviewed)} reviewed pages left as they are." if reviewed else "."))
+
+    def _clean_and_flag(self, d: Path, pages: list[int], fresh: bool = False):
+        """Clean the given pages (with the whole book's text as context) and replace their flags
+        and review entries; other pages keep theirs."""
+        texts = sorted((d / "text").glob("p[0-9][0-9][0-9][0-9].md"))
+        cleaned, log = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+        by_page = {int(f.stem[1:]): paras for f, paras in zip(texts, cleaned)}
+        (d / "clean").mkdir(exist_ok=True)
+        for n in pages:
+            if n in by_page:
+                self._write_clean(d, n, by_page[n])
+        if fresh:
+            _write_json(d / "autofix_log.json", log.entries)
+        old = _read_json(d / "flags.json", {"flags": []})
+        review = _read_json(d / "review.json", {})
+        drop = set(pages)
+        gone = [f["id"] for f in old.get("flags", []) if f["page"] in drop]
+        if any(i in review for i in gone):
+            for i in gone:
+                review.pop(i, None)
+            _write_json(d / "review.json", review)
+        self.dic.ready.wait(timeout=60)
+        allp = self._clean_pages(d)
+        found = flagging.flag_book(allp, Lexicon(), self.dic)
+        keep = [f for f in old.get("flags", []) if f["page"] not in drop]
+        add = [f for f in flagging.to_json(found) if f["page"] in drop]
+        _write_json(d / "flags.json", {"summary": flagging.summary(found, [p for p in allp if p]),
+                                       "flags": sorted(keep + add, key=lambda f: (f["page"], f["para"], f["start"]))})
 
     def _finish_reread(self, d: Path):
         """After re-reading: give each new page its cleaned text and its own flags, leaving
@@ -749,7 +821,8 @@ class Api:
         files = sorted((d / "text").glob("p*.md"))
         if not files:
             raise RuntimeError("Run OCR first")
-        if (d / "clean").exists() and not o.get("overwrite"):
+        auto = (d / ".interim").exists() and not _read_json(d / "review.json", {})
+        if (d / "clean").exists() and not o.get("overwrite") and not auto:
             raise RuntimeError("Already cleaned. Re-running would discard review fixes; "
                                "confirm overwrite in the app.")
         self.job.report(0, 1, f"Cleaning {len(files)} pages...")
@@ -759,7 +832,7 @@ class Api:
         for f, paras in zip(files, pages):
             (d / "clean" / f.name).write_text("\n\n".join(paras) + "\n", encoding="utf-8")
         _write_json(d / "autofix_log.json", log.entries)
-        for stale in ("flags.json", "review.json", ".approved"):
+        for stale in ("flags.json", "review.json", ".approved", ".interim"):
             (d / stale).unlink(missing_ok=True)
         self.job.report(1, 1, f"Cleaned. {len(log.entries)} changes logged.")
 

@@ -56,8 +56,10 @@ function applyPrefs() {
   $("#motionToggle").disabled = systemReduced;
   $("#proofToggle").checked = !!prefs.proofread;
   $("#paraToggle").checked = !!prefs.live_paragraphs;
+  $("#rwrToggle").checked = prefs.review_while_reading !== false;
   if (systemReduced) $("#motionToggle").parentElement.title = "Windows asks apps to reduce motion";
 }
+$("#rwrToggle").onchange = async e => { prefs.review_while_reading = e.target.checked; try { await api("set_pref", "review_while_reading", e.target.checked); } catch { /* kept for this session */ } toast(e.target.checked ? "Each page goes to Review as soon as it is read" : "Review waits until you clean and check the book"); };
 $("#paraToggle").onchange = async e => { prefs.live_paragraphs = e.target.checked; try { await api("set_pref", "live_paragraphs", prefs.live_paragraphs); } catch { /* kept for this session */ } toast(e.target.checked ? "Paragraphs will show as they are read, from the next reading run" : "Pages will show when each is finished, from the next reading run"); };
 $("#proofToggle").onchange = async e => { prefs.proofread = e.target.checked; try { await api("set_pref", "proofread", prefs.proofread); } catch { /* kept for this session */ } };
 $("#motionToggle").onchange = async e => { prefs.motion = e.target.checked; applyPrefs(); try { await api("set_pref", "motion", prefs.motion); } catch { /* kept for this session */ } };
@@ -1159,19 +1161,19 @@ function renderQueue(q, enter) {
         <button class="ghost icon" data-rm="${it.book}" title="Remove from the queue" ${busy ? "disabled" : ""}>${ic("close")}</button></div></div>`;
   }).join("");
   const rep = q.report || {}, rb = rep.books || [];
-  const report = rb.length ? `<div class="card q-report"><h3>Last run${rep.started ? ` · started ${esc(rep.started)}` : ""}${rep.updated ? `, last update ${esc(rep.updated)}` : ""}</h3>
+  const report = rb.length ? `<div class="panel q-report"><h3>Last run${rep.started ? ` · started ${esc(rep.started)}` : ""}${rep.updated ? `, last update ${esc(rep.updated)}` : ""}</h3>
     <table class="q-table"><tr><th>Book</th><th>Result</th><th>Pages read</th><th>Hours</th><th>To review</th></tr>
     ${rb.map(r => `<tr><td class="te">${esc(r.title || r.book)}</td><td>${esc(Q_STATE[r.state] || r.state || "")}${r.error ? `: ${esc(r.error)}` : ""}</td>
       <td>${r.pages_read ?? ""}</td><td>${r.hours ?? ""}</td><td>${r.flags_open != null ? `${r.flags_open} (${r.high_open} likely errors)` : ""}</td></tr>`).join("")}</table></div>` : "";
   const notQueued = state.books.filter(b => !q.items.some(it => it.book === b.id) && b.ocr_done < b.pages);
   $("#main").innerHTML = `<div class="${enter ? "view-enter" : ""}">
     <div class="head"><div class="grow"><h2>Reading queue</h2>
-      <div class="by small muted">Books are read one after another, then cleaned and their words to review found. Leave the computer on overnight; stopping loses nothing.</div></div>
+      <div class="small muted q-sub">Books are read one after another, then cleaned and their words to review found. Leave the computer on overnight; stopping loses nothing.</div></div>
       <div class="row">${q.running
         ? `<button id="qStop">${ic("stop")} Stop after this page</button>`
         : `<button class="primary" id="qStart" ${q.items.some(it => it.state !== "done") ? "" : "disabled"}>${ic("play")} Start the queue</button>`}</div></div>
-    ${q.items.length ? `<div class="card q-list">${rows}</div>` : `<div class="card"><p class="muted">The queue is empty. Add books below, or with ⋯ → Add to reading queue in the library.</p></div>`}
-    ${notQueued.length ? `<div class="card"><h3>Add a book</h3><div class="q-add">${notQueued.map(b => `<button class="ghost" data-add="${b.id}">${ic("plus")} <span class="te">${esc(b.title)}</span> <span class="muted small">${b.ocr_done}/${b.pages}</span></button>`).join("")}</div></div>` : ""}
+    ${q.items.length ? `<div class="panel q-list">${rows}</div>` : `<div class="panel"><p class="muted">The queue is empty. Add books below, or with ⋯ → Add to reading queue in the library.</p></div>`}
+    ${notQueued.length ? `<div class="panel"><h3>Add a book</h3><div class="q-add">${notQueued.map(b => `<button class="ghost" data-add="${b.id}">${ic("plus")} <span class="te">${esc(b.title)}</span> <span class="muted small">${b.ocr_done}/${b.pages}</span></button>`).join("")}</div></div>` : ""}
     ${report}</div>`;
   const act = (sel, fn) => $$(sel).forEach(el => el.onclick = async () => { try { renderQueue(await fn(el)); loadBooks(); } catch (e) { toast(e.message); } });
   act("[data-up]", el => api("queue_move", el.dataset.up, -1));

@@ -440,4 +440,5 @@ button.danger:hover { background: rgba(155,44,31,.08); }
 #queueBtn .pill { margin-left: 4px; }
 button.icon { padding: 4px 8px; min-width: 0; }
 [hidden] { display: none !important; }
-.trust-common { margin-top: 10px; display: flex; gap: 6px; align-items: center; }
+.trust-common { margin-top: 12px; display: block; line-height: 1.5; }
+.trust-common input { width: auto; margin-right: 6px; vertical-align: -2px; }

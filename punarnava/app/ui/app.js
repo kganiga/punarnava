@@ -332,7 +332,7 @@ function renderOverview() {
     <div class="grid2">
       <div class="panel"><h3>What the checker found <span class="pill">${s.flag_rate ? (s.flag_rate * 100).toFixed(1) + "% of words" : "not run yet"}</span></h3>
         <div class="bars" id="bars">${renderBars(s.by_reason || {})}</div>
-        <label class="radio small trust-common" title="Words seen often in large Telugu text collections (Leipzig corpora and CC-100) are not listed as 'Not in dictionary'. Every stronger check still runs. Measured on a test book: a third fewer words to review, and about 1 more real misread in 100 is missed (a misread that is itself a common word)."><input type="checkbox" id="trustCommon" ${prefs.trust_common_words ? "checked" : ""}> Don't list common Telugu words as "Not in dictionary" <span class="muted">(about a third fewer words to review)</span></label></div>
+        <label class="radio small trust-common" title="Words seen often in large Telugu text collections (Leipzig corpora and CC-100) are not listed as 'Not in dictionary'. Every stronger check still runs. Measured on a test book: a third fewer words to review, and about 1 more real misread in 100 is missed (a misread that is itself a common word)."><input type="checkbox" id="trustCommon" ${prefs.trust_common_words !== false ? "checked" : ""}> Don't list common Telugu words as "Not in dictionary" <span class="muted">(about a third fewer words to review)</span></label></div>
       <div class="panel"><h3>Review progress</h3>${renderDonut(b)}</div>
     </div>
     <div class="grid2">

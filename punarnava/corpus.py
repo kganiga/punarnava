@@ -22,7 +22,7 @@ from .telugu import key
 INDEX = Path(__file__).resolve().parent.parent / "data" / "lexicon" / "te_wiki.u64"
 # Common Telugu word forms: seen at least 3 times in the Leipzig Telugu corpora AND at least 10
 # times in CC-100 Telugu, and not a likely OCR letter-swap of a far more common word.
-# Built by scripts/build_common_words.py. Used only when the user turns it on (Review settings).
+# Built by scripts/build_common_words.py. Used unless the user turns it off (book Overview).
 COMMON = INDEX.with_name("te_common.u64")
 _lock = threading.Lock()
 _arrs: dict = {}

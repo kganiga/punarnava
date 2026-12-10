@@ -813,7 +813,7 @@ class Api:
         """Review setting "trust common words": forms common in Telugu corpora are not listed as
         'not in dictionary' (data/lexicon/te_common.u64, scripts/build_common_words.py)."""
         from .. import corpus
-        if not _prefs(self).get("trust_common_words") or not corpus.COMMON.exists():
+        if not _prefs(self).get("trust_common_words", True) or not corpus.COMMON.exists():
             return None
         return lambda w: corpus.has(w, corpus.COMMON)
 

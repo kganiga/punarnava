@@ -241,3 +241,14 @@ def test_review_while_reading_can_be_turned_off(api, tmp_path):  # noqa: F811
     b = api.add_book(str(_pdf(tmp_path)), "పరీక్ష", "")["id"]
     _run(api, b, "ocr", dpi=80, pages="1")
     assert not api.book(b)["cleaned"]
+
+
+def test_queue_left_running_by_a_closed_app_shows_as_stopped(api):  # noqa: F811
+    from punarnava.app.api import library_root
+    import json as _j
+    (library_root() / "x").mkdir()
+    (library_root() / "x" / "book.json").write_text("{}", encoding="utf-8")
+    (library_root().parent / "queue.json").write_text(_j.dumps(
+        {"running": True, "items": [{"book": "x", "pages": "", "state": "reading"}]}), encoding="utf-8")
+    q = api.queue_list()
+    assert q["running"] is False and q["items"][0]["state"] == "stopped"

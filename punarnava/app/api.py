@@ -302,6 +302,13 @@ class Api:
     def _queue(self) -> dict:
         q = _read_json(self._queue_path(), {"running": False, "items": []})
         q["items"] = [it for it in q["items"] if (library_root() / it["book"] / "book.json").exists()]
+        if not getattr(self, "_queue_active", False) and (q["running"] or any(it["state"] in ("reading", "cleaning") for it in q["items"])):
+            # the app (or the computer) stopped while the queue ran: nothing is lost, it continues
+            # from the pages already read when started again
+            q["running"] = False
+            for it in q["items"]:
+                if it["state"] in ("reading", "cleaning"):
+                    it["state"] = "stopped"
         return q
 
     def queue_list(self):
@@ -339,6 +346,7 @@ class Api:
         return self.queue_list()
 
     def queue_start(self):
+        self._queue_active = True
         q = self._queue()
         q["running"] = True
         for it in q["items"]:
@@ -388,6 +396,7 @@ class Api:
                 q["running"] = False if not todo else q["running"]
                 _write_json(self._queue_path(), q)
                 self._queue_book = None
+                self._queue_active = False
                 return
             if self.job.running:              # something the user started: wait for it
                 self._queue_wait()

@@ -442,3 +442,11 @@ button.icon { padding: 4px 8px; min-width: 0; }
 [hidden] { display: none !important; }
 .trust-common { margin-top: 12px; display: block; line-height: 1.5; }
 .trust-common input { width: auto; margin-right: 6px; vertical-align: -2px; }
+
+.files { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; }
+.files-l { display: inline-flex; gap: 6px; align-items: center; font-weight: 600; margin-right: 4px; }
+.files-l .ic { width: 15px; height: 15px; color: var(--ok); }
+.file-chip { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 0; padding: 5px 12px; line-height: 1.25; }
+.file-chip span { font-size: 11px; color: var(--ink-3); font-weight: 400; }
+.files .warn { color: var(--accent); flex-basis: 100%; }
+.files .muted { flex-basis: 100%; }

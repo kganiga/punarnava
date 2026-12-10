@@ -124,6 +124,7 @@ async function loadBooks() {
 }
 function progressPct(b) {
   let p = b.pages ? 40 * Math.min(1, b.ocr_done / b.pages) : 0;
+  if (b.ocr_done < b.pages) return Math.round(p);   // the bar matches the label: reading comes first
   if (b.cleaned) p += 10; if (b.flagged) p += 10;
   if (b.flagged && b.flags_total) p += 25 * (1 - b.flags_open / b.flags_total); else if (b.flagged) p += 25;
   if (b.approved) p += 5; if (b.epub || b.pdf) p += 10;
@@ -131,11 +132,13 @@ function progressPct(b) {
 }
 function stageLabel(b) {
   if (b.busy) return "working…";
+  if (!b.ocr_done) return "not read yet";
+  if (b.ocr_done < b.pages) return `read ${b.ocr_done}/${b.pages}`;
+  if (b.flagged && b.flags_open) return `${fmt(b.flags_open)} to review`;
   if (b.pdf || b.epub) return "published";
-  if (b.flagged) return b.flags_open ? `${b.flags_open} to review` : "reviewed";
-  if (b.cleaned) return "cleaned";
-  if (b.ocr_done) return `read ${b.ocr_done}/${b.pages}`;
-  return "new";
+  if (b.approved) return "ready to publish";
+  if (b.flagged) return "reviewed";
+  return b.cleaned ? "cleaned" : "read";
 }
 
 $("#addBtn").onclick = () => addBookDialog();
@@ -277,8 +280,9 @@ function steps(b) {
   const allRead = b.ocr_done >= b.pages && b.pages > 0;
   return [
     { k: "ocr", t: "Read scans", s: st(allRead, "ocr"), d: b.ocr_done ? `${b.ocr_done}/${b.pages} pages` : `${b.pages} pages`,
-      btn: [...(allRead ? [] : [[b.ocr_done ? "Continue" : "Start", "ocr", true], ["Choose pages…", "ocr-pick", true], ["Test 5", "ocr-test", !b.ocr_done]]),
-            ...(b.ocr_done ? [["Read again", "reread-all", true]] : [])] },
+      btn: allRead ? [["Read again", "reread-all", true]]
+        : b.ocr_done ? [["Continue", "ocr", true], ["Choose pages…", "ocr-pick", true]]
+        : [["Start", "ocr", true], ["Test 5", "ocr-test", true]] },
     { k: "autofix", t: "Auto-clean", s: st(b.cleaned, "autofix"), d: b.cleaned ? `${b.autofix_log.length} fixes logged` : "stamps, headers, lines",
       btn: [[b.cleaned ? "Redo" : "Clean", "autofix", b.ocr_done > 0]] },
     { k: "flag", t: "Find errors", s: st(b.flagged, "flag"), d: b.flagged ? `${b.flags_total} flagged` : "dictionary check",
@@ -287,9 +291,19 @@ function steps(b) {
       btn: b.flagged && b.flags_open ? [["Open", "review", true], ["Skip…", "review-skip", true]] : [] },
     { k: "finish", t: "Finish & learn", s: st(b.approved, "finish"), d: b.approved ? "lexicon updated" : "teach the lexicon",
       btn: [["Finish", "finish", b.flagged]] },
-    { k: "publish", t: "Publish", s: st(b.epub || b.pdf, "publish"), d: b.pdf || b.epub ? "all formats ready" : "6×9 PDF · EPUB · DOCX · MD · TXT",
-      btn: [[b.pdf || b.epub ? "Remake" : "Make", "publish", b.cleaned], ...[["PDF", "pdf"], ["EPUB", "epub"], ["DOCX", "docx"], ["MD", "md"], ["TXT", "txt"]].filter(([, f]) => b[f]).map(([l, f]) => [l, `open:book.${f}`, true])] },
+    { k: "publish", t: "Publish", s: st(b.epub || b.pdf, "publish"), d: b.pdf || b.epub ? "files ready below" : "6×9 PDF · EPUB · DOCX · MD · TXT",
+      btn: [[b.pdf || b.epub ? "Remake" : "Make", "publish", b.cleaned]] },
   ];
+}
+const FORMATS = [["pdf", "PDF", "6×9 print"], ["epub", "EPUB", "e-reader"], ["docx", "Word", "editable"], ["md", "Markdown", "plain text with headings"], ["txt", "Text", "plain text"]];
+function filesRow(b) {
+  const have = FORMATS.filter(([f]) => b[f]);
+  if (!have.length) return "";
+  const early = b.ocr_done < b.pages ? `<span class="small warn">Made before every page was read (${b.ocr_done}/${b.pages}). Remake it when reading is done.</span>`
+    : b.flags_open ? `<span class="small muted">${fmt(b.flags_open)} words not reviewed yet. Remake after review for the cleanest text.</span>` : "";
+  return `<div class="files"><span class="files-l">${ic("check")} Your files</span>
+    ${have.map(([f, l, d]) => `<button class="file-chip" data-act="open:book.${f}" title="Open the ${l} file (${d})"><b>${l}</b><span>${d}</span></button>`).join("")}
+    <button class="ghost" data-act="open:" title="Show the book's folder">Show in folder</button>${early}</div>`;
 }
 function nextStep(b) {
   if (isRunning()) return [ic("live"), `Working: ${state.job.kind}`, state.job.message || "…"];
@@ -327,6 +341,7 @@ function renderOverview() {
         </div>`).join("")}
       </div>
       <div class="next"><div class="ic-round">${icn}</div><div class="grow"><b>${esc(title)}</b><span class="small muted">${esc(sub)}</span></div></div>
+      ${filesRow(b)}
       <div id="jobbar" class="jobbar"></div>
     </div>
     <div class="grid2">
@@ -574,8 +589,13 @@ function renderLive() {
 function liveButtons() {
   const b = state.book;
   if (isRunning("ocr")) return `<button id="stopLive" title="Finish the page being read, then stop. Nothing is lost.">${ic("stop")} Stop after this page</button><button id="stopNow" class="danger" title="Stop at once. The page being read is dropped and read again when you continue.">${ic("stop")} Stop now</button>`;
-  if (b.ocr_done >= b.pages && b.pages) return `<span class="pill ok">${ic("check")} All ${b.pages} pages read</span><button data-act="autofix" class="primary" ${b.cleaned ? "disabled" : ""}>Next: auto-clean</button>`;
-  return `<button class="primary" data-act="ocr">${ic("play")} ${b.ocr_done ? "Continue reading" : "Start reading"}</button><button data-act="ocr-pick" title="Read only some pages, e.g. 1-5, 12, 20-30">Choose pages…</button><button data-act="ocr-test">Test 5 pages</button>`;
+  if (b.ocr_done >= b.pages && b.pages) {
+    const next = !b.cleaned ? `<button data-act="autofix" class="primary">Next: auto-clean</button>`
+      : !b.flagged ? `<button data-act="flag" class="primary">Next: find errors</button>`
+      : b.flags_open ? `<button data-act="review" class="primary">Next: review ${fmt(b.flags_open)} words</button>` : "";
+    return `<span class="pill ok">${ic("check")} All ${b.pages} pages read</span>${next}`;
+  }
+  return `<button class="primary" data-act="ocr">${ic("play")} ${b.ocr_done ? "Continue reading" : "Start reading"}</button><button data-act="ocr-pick" title="Read only some pages, e.g. 1-5, 12, 20-30">Choose pages…</button>${b.ocr_done ? "" : `<button data-act="ocr-test">Test 5 pages</button>`}`;
 }
 async function refreshLive() {
   if (!$("#pgrid")) return;

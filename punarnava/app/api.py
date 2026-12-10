@@ -1129,7 +1129,7 @@ def _wiki_only(f: dict) -> bool:
 def _common_only(f: dict) -> bool:
     """A low-priority "not in dictionary" word that is common in Telugu corpora."""
     from .. import corpus
-    return (f["priority"] == "low" and f["reason"] == "unknown_rare" and corpus.COMMON.exists()
+    return (f["priority"] == "low" and f["reason"] in ("unknown_rare", "near_common") and corpus.COMMON.exists()
             and corpus.has(f["word"], corpus.COMMON))
 
 

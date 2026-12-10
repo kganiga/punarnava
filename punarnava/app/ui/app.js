@@ -86,7 +86,7 @@ function confetti() {
 
 const REASONS = {
   junk_char: ["Stray symbols / debris", "#9b2c1f"], bad_start: ["Starts with vowel sign", "#b5432c"],
-  mixed_script: ["Latin or digits mixed in", "#c76a3a"], near_frequent: ["1 letter from a common word", "#8a5a00"],
+  mixed_script: ["Latin or digits mixed in", "#c76a3a"], near_frequent: ["1 letter from a common word", "#8a5a00"], near_common: ["Common word, 1 letter from another", "#b08a4a"],
   known_error: ["Fixed before", "#6b4a8a"], weak_spelling: ["Possible misspelling", "#2d5a8a"],
   unknown_rare: ["Not in dictionary", "#9a8f7d"], other_script: ["Read as another script", "#a03a5a"],
   unpaired_quote: ["Quotation mark without its pair", "#6a6f8a"],

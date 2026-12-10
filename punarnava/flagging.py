@@ -5,6 +5,7 @@ Reasons, strongest first:
   bad_start      word begins with a vowel sign/virama: impossible in Telugu
   mixed_script   Telugu glued to Latin letters or ASCII digits
   near_frequent  rare in this book, but 1 akshara away from a frequent word
+  near_common    like near_frequent, but the word itself is common in Telugu text (low)
   junk_char      brackets/bars glued to Telugu or 4+ repeated aksharas (OCR debris)
   other_script   letters of another Indic script (e.g. a stylised title read as Kannada)
   weak_spelling  only in the noisy subtitles list, a dictionary word is 1 akshara away (low)
@@ -151,7 +152,9 @@ def flag_book(pages: list[list[str]], lex: Lexicon, dic=None, common=None) -> li
                     if dic is not None:
                         near = near + [w for w in dic.suggest(word) if w not in near]
                     if near and near[0] in frequent:
-                        reason, sugg = "near_frequent", near[:4]
+                        # a common Telugu word (e.g. వెళ్లారు next to వెళ్లాడు) is usually right
+                        reason = "near_common" if common is not None and common(word) else "near_frequent"
+                        sugg = near[:4]
                     elif common is not None and common(word):
                         continue
                     elif counts[telugu.key(word)] <= RARE and near:

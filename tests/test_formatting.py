@@ -81,3 +81,11 @@ def test_common_words_are_not_listed_as_unknown_but_still_checked():
     after = {f.word: f.reason for f in flagging.flag_book(pages, lex, common=lambda w: True)}
     assert all(r != "unknown_rare" for r in after.values())
     assert {w for w, r in before.items() if r != "unknown_rare"} <= set(after)    # stronger checks stay
+
+
+def test_common_word_next_to_a_frequent_word_is_low_priority():
+    pages = [["వెళ్లాడు. వెళ్లాడు. వెళ్లాడు. వాళ్లు వెళ్లారు."]]
+    lex = Lexicon()
+    assert {f.word: f.reason for f in flagging.flag_book(pages, lex)}["వెళ్లారు"] == "near_frequent"
+    f = {f.word: f for f in flagging.flag_book(pages, lex, common=lambda w: w == "వెళ్లారు")}["వెళ్లారు"]
+    assert f.reason == "near_common" and f.priority == "low" and f.suggestions

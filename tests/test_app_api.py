@@ -15,6 +15,16 @@ def api(tmp_path, monkeypatch):
     return Api()
 
 
+def test_common_words_option_is_on_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("PUNARNAVA_HOME", str(tmp_path / "home"))
+    from punarnava import corpus
+    from punarnava.app.api import Api
+    a = Api()
+    assert (a._common() is not None) == corpus.COMMON.exists()
+    a.set_pref("trust_common_words", False)
+    assert a._common() is None
+
+
 def _pdf(tmp_path) -> Path:
     fitz = pytest.importorskip("fitz")
     doc = fitz.open()
@@ -61,6 +71,7 @@ def test_full_flow_fixes_text_and_learns(api, tmp_path):
 
 
 def test_approve_resolves_every_flag_of_that_word(api, tmp_path):
+    api.set_pref("trust_common_words", False)   # needs every unknown word flagged
     b = _ready_book(api, tmp_path)
     flags = api.review_list(b)
     dup = [f for f in flags if f["word"] == "ఆగలేదు"]
@@ -70,6 +81,7 @@ def test_approve_resolves_every_flag_of_that_word(api, tmp_path):
 
 
 def test_fix_whole_book(api, tmp_path):
+    api.set_pref("trust_common_words", False)   # needs every unknown word flagged
     b = _ready_book(api, tmp_path)
     f = [f for f in api.review_list(b) if f["word"] == "ఆగలేదు"][0]
     api.review_decide(b, f["id"], "fix", "ఆగిపోలేదు", True)

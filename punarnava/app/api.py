@@ -1206,6 +1206,12 @@ def _live(self, book_id: str, since: int = 0, since_reading: int = 0):
     return out
 
 
+def _avg_ocr_seconds(timing: list) -> float | None:
+    """Average OCR time per page; pages taken from a typed PDF's own text don't count."""
+    ocrd = [t["seconds"] for t in timing if not t.get("source")]
+    return round(sum(ocrd) / len(ocrd), 1) if ocrd else None
+
+
 def _stats(self, book_id: str):
     d = self._book(book_id)
     counts = _book_counts(self, d)
@@ -1221,7 +1227,7 @@ def _stats(self, book_id: str):
         "by_reason": flags.get("summary", {}).get("by_reason", {}),
         "flag_rate": flags.get("summary", {}).get("flag_rate", 0),
         "review_actions": actions,
-        "avg_seconds": round(sum(t["seconds"] for t in timing) / len(timing), 1) if timing else None,
+        "avg_seconds": _avg_ocr_seconds(timing),
         "dictionary": self.dic.stats(),
     }
 

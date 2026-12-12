@@ -109,6 +109,8 @@ def main(argv=None):
     o.add_argument("--dpi", type=int, default=350)
     o.add_argument("--no-clean", action="store_true", help="skip denoise/deskew")
     o.add_argument("--proofread", action="store_true", help="run the optional Gemma proofreader")
+    o.add_argument("--no-text-layer", action="store_true",
+                   help="OCR every page even when a typed PDF's own text checks out")
     sc = sub.add_parser("score", help="compare an OCR page with a hand-checked answer key")
     sc.add_argument("ocr", type=Path)
     sc.add_argument("truth", type=Path)
@@ -120,7 +122,7 @@ def main(argv=None):
     elif a.cmd == "ocr":
         from . import ocr
         ocr.ocr_pdf(a.pdf, a.book, a.pages, a.dpi, clean=not a.no_clean,
-                    proofread=True if a.proofread else None)
+                    proofread=True if a.proofread else None, text_layer=not a.no_text_layer)
     elif a.cmd == "publish":
         cmd_publish(a.book, a.title, a.author, a.page_size, not a.no_glossary)
     elif a.cmd == "figures":

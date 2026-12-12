@@ -8,3 +8,5 @@ typst
 pytest
 pywebview
 pypandoc_binary
+fonttools
+uharfbuzz

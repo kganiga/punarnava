@@ -710,3 +710,6 @@ html[data-theme="dark"] .ok-btn { border-color: rgba(47,211,164,.5); }
 .studio .scan .none, .studio .text .reading-card { margin: auto; }
 #below .pages-panel, #below .logbox { margin: 10px 4px 0; }
 #below .pages-grid { margin-top: 8px; }
+.tele .now-mini .now-thumb { display: none; }
+.tele .now-mini { margin-top: 6px; }
+.tele .lanes { gap: 4px; margin-top: 8px; }

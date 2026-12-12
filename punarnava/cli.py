@@ -4,6 +4,7 @@
   python -m punarnava autofix out/book1       # out/book1/text/*.md  -> clean/ + autofix_log.json
   python -m punarnava flag    out/book1        # clean/ -> flags.json (+ summary)
   python -m punarnava approve out/book1        # trust every unflagged word of this book
+  python -m punarnava report  out/book1        # quality.html: pages to proofread first
   python -m punarnava publish out/book1 --title "..." --author "..."   # -> book.pdf/.epub/.docx/.md/.txt
   python -m punarnava figures out/book1      # crop pictures for pages OCR'd before figure support
   python -m punarnava score   ocr_page.md answer_key.md                # OCR accuracy (AER/WER)
@@ -38,7 +39,13 @@ def load_clean(book: Path) -> list[list[str]]:
 
 def cmd_autofix(book: Path):
     texts, files = _read_pages(book / "text")
-    pages, log = autofix.autofix_book(texts)
+    from . import corpus
+    from .dictionary import Dictionary
+    dic = Dictionary()
+    known = lambda w: dic.lex.known(w) or any(dic.lex.known(st) for st in telugu.stems(w))  # noqa: E731
+    common = (lambda w: corpus.has(w, corpus.COMMON)) if corpus.COMMON.exists() else None
+    pages, log = autofix.autofix_book(texts, known, corpus.has, common, strong=dic.strong,
+                                      corrections=dic.lex.corrections)
     (book / "clean").mkdir(exist_ok=True)
     for f, paras in zip(files, pages):
         (book / "clean" / f.name).write_text("\n\n".join(paras) + "\n", encoding="utf-8")
@@ -54,7 +61,9 @@ def cmd_autofix(book: Path):
 def cmd_flag(book: Path):
     pages = load_clean(book)
     lex = Lexicon()
-    flags = flagging.flag_book(pages, lex)
+    log = json.loads((book / "autofix_log.json").read_text(encoding="utf-8")) \
+        if (book / "autofix_log.json").exists() else []
+    flags = flagging.flag_book(pages, lex, fixed=[e for e in log if e.get("action") == "book_fix"])
     s = flagging.summary(flags, pages)
     (book / "flags.json").write_text(json.dumps(
         {"summary": s, "flags": flagging.to_json(flags)}, ensure_ascii=False, indent=2),
@@ -62,6 +71,15 @@ def cmd_flag(book: Path):
     print(f"{s['words']} words, {s['flags']} flagged ({s['flag_rate']:.1%}), "
           f"{s['high']} high-priority. {s['by_reason']}")
     print(f"Lexicon: {lex.stats()}")
+
+
+def cmd_report(book: Path):
+    from . import report
+    meta = json.loads((book / "book.json").read_text(encoding="utf-8")) if (book / "book.json").exists() else {}
+    r = report.write(book, load_clean(book), meta.get("title", ""))
+    print(f"{r['words']} words; {r['high_open']} high / {r['low_open']} low open. "
+          f"Proofread first: pages {r['proofread_first'][:10]}. Auto-clean: {r['autoclean']}")
+    print(f"Wrote {book / 'quality.html'}")
 
 
 def cmd_approve(book: Path):
@@ -93,7 +111,7 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="punarnava")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("autofix", "flag", "approve"):
+    for name in ("autofix", "flag", "approve", "report"):
         sub.add_parser(name).add_argument("book", type=Path)
     p = sub.add_parser("publish")
     p.add_argument("book", type=Path)
@@ -127,7 +145,7 @@ def main(argv=None):
         from . import figures
         print(f"{figures.backfill(a.book)} pictures saved to {a.book / 'figures'}")
     else:
-        {"autofix": cmd_autofix, "flag": cmd_flag, "approve": cmd_approve}[a.cmd](a.book)
+        {"autofix": cmd_autofix, "flag": cmd_flag, "approve": cmd_approve, "report": cmd_report}[a.cmd](a.book)
 
 
 if __name__ == "__main__":

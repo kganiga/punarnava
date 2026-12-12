@@ -88,7 +88,7 @@ const REASONS = {
   junk_char: ["Stray symbols / debris", "#9b2c1f"], bad_start: ["Starts with vowel sign", "#b5432c"],
   mixed_script: ["Latin or digits mixed in", "#c76a3a"], near_frequent: ["1 letter from a common word", "#8a5a00"], near_common: ["Common word, 1 letter from another", "#b08a4a"],
   known_error: ["Fixed before", "#6b4a8a"], weak_spelling: ["Possible misspelling", "#2d5a8a"],
-  unknown_rare: ["Not in dictionary", "#9a8f7d"], other_script: ["Read as another script", "#a03a5a"],
+  auto_fixed: ["Fixed automatically (book evidence)", "#2f6f5e"], unknown_rare: ["Not in dictionary", "#9a8f7d"], other_script: ["Read as another script", "#a03a5a"],
   unpaired_quote: ["Quotation mark without its pair", "#6a6f8a"],
 };
 const STATUS = { known: "In dictionary", inflected: "Known word + ending", book: "Frequent in this book", unknown: "Not found" };
@@ -298,12 +298,13 @@ function steps(b) {
 const FORMATS = [["pdf", "PDF", "6×9 print"], ["epub", "EPUB", "e-reader"], ["docx", "Word", "editable"], ["md", "Markdown", "plain text with headings"], ["txt", "Text", "plain text"]];
 function filesRow(b) {
   const have = FORMATS.filter(([f]) => b[f]);
-  if (!have.length) return "";
+  if (!have.length && !b.flagged) return "";
   const early = b.ocr_done < b.pages ? `<span class="small warn">Made before every page was read (${b.ocr_done}/${b.pages}). Remake it when reading is done.</span>`
     : b.flags_open ? `<span class="small muted">${fmt(b.flags_open)} words not reviewed yet. Remake after review for the cleanest text.</span>` : "";
   return `<div class="files"><span class="files-l">${ic("check")} Your files</span>
     ${have.map(([f, l, d]) => `<button class="file-chip" data-act="open:book.${f}" title="Open the ${l} file (${d})"><b>${l}</b><span>${d}</span></button>`).join("")}
-    <button class="ghost" data-act="open:" title="Show the book's folder">Show in folder</button>${early}</div>`;
+    ${b.flagged ? `<button class="file-chip" data-act="report" title="Which pages to proofread first, and everything auto-clean changed"><b>Quality report</b><span>pages to check first</span></button>` : ""}
+    <button class="ghost" data-act="open:" title="Show the book's folder">Show in folder</button>${have.length ? early : ""}</div>`;
 }
 function nextStep(b) {
   if (isRunning()) return [ic("live"), `Working: ${state.job.kind}`, state.job.message || "…"];
@@ -413,6 +414,7 @@ function dictSources(d) {
 /* ---------- jobs ---------- */
 async function act2(k) {
   if (k.startsWith("open:")) return api("open_path", state.book.id, k.slice(5)).catch(e => toast(e.message));
+  if (k === "report") return api("quality_report", state.book.id, true).catch(e => toast(e.message));
   if (k === "review") return openReview();
   if (k === "reread-all") return rereadPages("all");
   if (k === "review-skip") return skipReviewDialog();

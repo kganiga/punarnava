@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 import regex
 
-from . import telugu
+from . import booklex, footnotes, telugu
 from .figures import is_figure_line
 
 EDGE_LINES = 2           # how many lines at top/bottom of a page count as header/footer zone
@@ -94,10 +94,14 @@ GLUED = regex.compile(r"(?<=[\u0c15-\u0c39\u0c3e-\u0c4d\u0c02\u0c03])(?=[\u0c05-
 
 class Words:
     """Is this a real word? known(): the dictionaries (optional); seen(): weaker evidence such as
-    the Wikipedia word forms, which also hold fragments and typos (optional); counts: this book."""
+    the Wikipedia word forms, which also hold fragments and typos (optional); counts: this book.
+    book (booklex.BookWords, optional): this book's own vocabulary, counted away from line ends;
+    with it, line-break splits are judged on the book's evidence (booklex.should_join)."""
 
-    def __init__(self, known=None, counts=None, seen=None):
+    def __init__(self, known=None, counts=None, seen=None, book=None, common=None, strong=None):
         self.known, self.seen, self.counts = known, seen, counts or Counter()
+        self.book, self.common = book, common
+        self.evidence = booklex.Evidence(book, known, strong, common, seen) if book is not None else None
 
     def real(self, w: str) -> bool:
         """A word on its own: in a dictionary, or used elsewhere in this book too."""
@@ -115,6 +119,9 @@ def _line_join(out: str, nxt: str, words: "Words | None", fixes: list) -> str:
         w1, w2 = a.group(1), b.group(1)
         if telugu.starts_with_mark(w2):            # a word cannot start with a vowel sign
             fixes.append(("joined_broken_word", f"{w1} {w2} -> {w1}{w2}"))
+            return out + nxt
+        if words and words.evidence is not None and booklex.should_join(w1, w2, words.evidence):
+            fixes.append(("joined_broken_word", f"{w1} {w2} -> {w1}{w2} (book evidence)"))
             return out + nxt
         # the second half must not be a word of its own anywhere (dictionary, this book or
         # Wikipedia): two real words side by side stay two words
@@ -195,16 +202,25 @@ def _join(lines: list[str], words: "Words | None" = None, fixes: list | None = N
     return out
 
 
-def autofix_book(raw_pages: list[str], known=None, seen=None) -> tuple[list[list[str]], FixLog]:
+def autofix_book(raw_pages: list[str], known=None, seen=None, common=None, book_fix: bool = True,
+                 corrections=None, strong=None) -> tuple[list[list[str]], FixLog]:
     """raw_pages: OCR markdown per page. Returns paragraphs per page + log.
     known: optional word -> bool (the dictionaries); without it broken words are only joined
     when the second half starts with a vowel sign, and run-together words are not split.
-    seen: optional weaker word -> bool (Wikipedia forms), accepted for the joined result only."""
+    seen: optional weaker word -> bool (Wikipedia forms), accepted for the joined result only.
+    common: optional word -> bool (forms common in Telugu corpora).
+    strong: optional word -> bool, in a curated dictionary exactly as written.
+    book_fix: use this book's own vocabulary (booklex): rejoin words split at line ends and fix
+    one-letter misreads of the book's frequent words when the evidence is overwhelming. Every
+    such fix is logged as "book_fix" with its evidence. Needs known.
+    corrections: optional wrong -> right (your past fixes), which confirm letter confusions."""
     log = FixLog()
     split = [telugu.normalize(p).split("\n") for p in raw_pages]
     headers = find_running_headers([[_strip_markdown_heading(l) for l in p] for p in split])
-    words = Words(known, seen=seen, counts=Counter(w for p in split for line in p for w in regex.findall(rf"[{TEL}]+", line)))
-    pages = []
+    book = booklex.BookWords.from_raw(["\n".join(p) for p in split]) if (book_fix and known) else None
+    words = Words(known, seen=seen, counts=Counter(w for p in split for line in p for w in regex.findall(rf"[{TEL}]+", line)),
+                  book=book, common=common, strong=strong)
+    pages, page_notes = [], []
     for n, lines in enumerate(split, 1):
         kept = clean_page(lines, n, headers, log)
         fixes: list = []
@@ -219,6 +235,10 @@ def autofix_book(raw_pages: list[str], known=None, seen=None) -> tuple[list[list
             paras.append(para)
         for action, text in fixes:
             log.add(n, action, text)
+        paras, notes = footnotes.extract(paras, n)
+        for note in notes:
+            log.add(n, "footnote", note[:60])
+        page_notes.append(notes)
         pages.append(paras)
 
     # Join a paragraph that runs over a page break.
@@ -234,4 +254,14 @@ def autofix_book(raw_pages: list[str], known=None, seen=None) -> tuple[list[list
             cur[-1] = last.rstrip("-") + first if last.endswith("-") else _line_join(last, first, words, [])
             nxt.pop(0)
             log.add(n + 1, "joined_across_pages", f"{last[-30:]} ⟶ {first[:30]}")
+
+    for paras, notes in zip(pages, page_notes):
+        paras.extend(notes)                 # each page's footnotes after its body text
+
+    if book is not None:
+        pages, changes, _ = booklex.fix_book(pages, known, common, corrections, seen)
+        for c in changes:
+            log.entries.append({"page": c["page"], "action": "book_fix",
+                                "text": f"{c['old']} -> {c['new']}: {c['evidence']}",
+                                "para": c["para"], "start": c["start"], "old": c["old"], "new": c["new"]})
     return pages, log

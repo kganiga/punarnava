@@ -246,6 +246,7 @@ class Api:
         s["timing"] = _read_json(d / "timing.json", [])
         s["autofix_log"] = _read_json(d / "autofix_log.json", [])[:300]
         s["lexicon"] = Lexicon().stats()
+        s["folder"] = str(d)
         return s
 
     # ---------------- jobs ----------------
@@ -1229,6 +1230,7 @@ def _live(self, book_id: str, since: int = 0, since_reading: int = 0):
     out["words"] = sum(counts.values())
     out["unique"] = len(counts)
     out["aksharas"] = sum(len(telugu.graphemes(w)) * n for w, n in counts.items())
+    out["page_aksharas"] = _page_aksharas(self, d)
     return out
 
 
@@ -1255,7 +1257,47 @@ def _stats(self, book_id: str):
         "review_actions": actions,
         "avg_seconds": _avg_ocr_seconds(timing),
         "dictionary": self.dic.stats(),
+        "page_aksharas": _page_aksharas(self, d),
     }
+
+
+def _page_aksharas(api: "Api", d: Path) -> list:
+    """Aksharas on each read page, in book order (the status strip's per-page bars)."""
+    files = _text_files(d)
+    stamp = (max((f.stat().st_mtime for f in files), default=0), len(files))
+    hit = api._counts_cache.get(("aks", d.name))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    out = [sum(len(telugu.graphemes(w)) for w in telugu.words(f.read_text(encoding="utf-8"))) for f in files]
+    api._counts_cache[("aks", d.name)] = (stamp, out)
+    return out
+
+
+_GLOSS = {}
+
+
+def _page_glossary(self, book_id: str, page: int, limit: int = 12):
+    """Old words on one page with their C.P. Brown / Janapada meaning (the live view's
+    పాత పదకోశం strip). Same rule as the glossary appendix; empty without those dictionaries."""
+    from .. import glossary
+    from ..dictionary import meanings_root
+    root = meanings_root()
+    stamp = (str(root),) + tuple((root / f"{n}.tsv").stat().st_mtime if (root / f"{n}.tsv").exists() else 0
+                                 for n in glossary.OLD_DICTS)
+    if _GLOSS.get("stamp") != stamp:
+        _GLOSS.update(stamp=stamp, src=glossary.load_sources(self.dic))
+    old, modern = _GLOSS["src"]
+    if not old:
+        return []
+    d = self._book(book_id)
+    files = _text_files(d)
+    if not 1 <= page <= len(files):
+        return []
+    paras = [p for p in files[page - 1].read_text(encoding="utf-8").split("\n\n") if p.strip()]
+    entries = glossary.build([paras], old, modern)
+    entries.sort(key=lambda e: -len(e.places))
+    return [{"word": e.word, "headword": e.headword, "meaning": e.meaning, "source": e.source}
+            for e in entries[:limit]]
 
 
 def _lookup(self, word: str, book_id: str = ""):
@@ -1345,6 +1387,7 @@ def _approve_word(self, word: str):
 
 Api.live = _live
 Api.stats = _stats
+Api.page_glossary = _page_glossary
 Api.lookup = _lookup
 Api.spellcheck = _spellcheck
 Api.compare = _compare

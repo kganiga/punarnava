@@ -122,7 +122,7 @@ def main(argv=None):
 
     _windows_app_id()
     api.window = webview.create_window("Punarnava · పునర్నవ", url, width=1320, height=880,
-                                       min_size=(1024, 680), background_color="#f5efe3",
+                                       min_size=(1024, 680), background_color="#08090b",
                                        text_select=True)   # pywebview blocks selecting/copying text by default
     webview.start(icon=str(ICON) if ICON.exists() else None)
 

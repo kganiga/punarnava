@@ -713,3 +713,13 @@ html[data-theme="dark"] .ok-btn { border-color: rgba(47,211,164,.5); }
 .tele .now-mini .now-thumb { display: none; }
 .tele .now-mini { margin-top: 6px; }
 .tele .lanes { gap: 4px; margin-top: 8px; }
+/* motion tied to real events (all of it stops with the Motion switch) */
+.flow .pulse { fill: var(--teal); filter: drop-shadow(0 0 4px var(--teal)); }
+.flow .pulse.hot { fill: var(--saffron); filter: drop-shadow(0 0 5px var(--saffron)); }
+.flow .pulse.wait { fill: var(--accent); filter: drop-shadow(0 0 5px var(--accent)); }
+.flyer { position: fixed; z-index: 70; pointer-events: none; font: 600 22px var(--te); color: var(--saffron); text-shadow: 0 0 12px rgba(245,154,58,.8); }
+html[data-theme="paper"] .flyer { color: var(--accent); text-shadow: none; }
+.dring .bgc { transform-origin: 66px 66px; animation: spin 60s linear infinite; }
+.flow .nd.wait rect { animation: waitglow 2.4s ease-in-out infinite; }
+@keyframes waitglow { 50% { filter: drop-shadow(0 0 6px rgba(240,100,60,.55)); } }
+body.calm .flyer { display: none; }

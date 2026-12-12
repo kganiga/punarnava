@@ -257,7 +257,7 @@ function renderBook(enter) {
   if (!b) { renderHome(); return; }
   const tabs = [["overview", "Overview"], ["live", "Live reading"], ["compare", "Read & compare"]];
   $("#main").innerHTML = `<div class="${enter ? "view-enter" : ""}">
-    <div class="strip" id="strip">${stripHtml()}</div>
+    <div class="strip" id="strip">${state.stripHtml = stripHtml()}</div>
     <section class="stage-panel">
     <div class="head"><div class="grow"><h2>${esc(b.title)}</h2><div class="by">${b.author ? esc(b.author) : `<a href="#" id="addAuthor" class="small">+ add author</a>`}</div></div>
       <div class="seg" role="tablist">${tabs.map(([k, l]) => `<button class="${state.tab === k ? "on" : ""}" data-tab="${k}">${l}${k === "live" && isRunning("ocr") ? ' <span class="busy-dot"></span>' : ""}</button>`).join("")}</div>
@@ -266,6 +266,7 @@ function renderBook(enter) {
     <div id="tabBody"></div></section>
     <div class="tele" id="tele"></div><div id="below"></div></div>`;
   bindStrip();
+  if (enter) sweepIn($("#strip"));
   $$("[data-tab]").forEach(el => el.onclick = () => { state.tab = el.dataset.tab; renderBook(); });
   $$("[data-open]").forEach(el => el.onclick = () => api("open_path", b.id, el.dataset.open).catch(e => toast(e.message)));
   $("#editBtn").onclick = editDialog;
@@ -378,6 +379,7 @@ function renderOverview() {
   });
   $$("#tabBody [data-act]").forEach(el => el.onclick = () => act2(el.dataset.act));
   $$("#tabBody [data-go]").forEach(el => el.onclick = () => { state.tab = el.dataset.go; renderBook(); });
+  if ($(".done-hero")) sweepIn($(".done-hero"));
   renderJobBar();
 }
 function renderBars(by) {
@@ -575,6 +577,7 @@ function renderLive() {
     <details class="logbox"><summary>Log</summary><pre class="ticker" id="ticker"></pre></details>`;
   $(".pages-panel").ontoggle = e => { state.live.gridOpen = e.target.open; };
   $("#tele").innerHTML = liveTeleHtml();
+  sweepIn($("#tele"));
   bindTextTools();
   $$("[data-act]").forEach(el => el.onclick = () => act2(el.dataset.act));
   const sb = $("#stopLive"); if (sb) sb.onclick = () => api("stop_job").then(() => toast("Stopping after this page…"));
@@ -783,6 +786,7 @@ async function showLivePage(p, reveal) {
   if ($("#lvChars")) $("#lvChars").textContent = chars ? `${fmt(chars)} characters` : "";
   if ($("#lvScanNote")) $("#lvScanNote").textContent = `${(C.blocks || []).length} blocks found`;
   renderPair($("#lvScan"), $("#lvText"), C, { reveal });
+  if (reveal && motion()) flyLetters((C.paragraphs || []).map(x => x.text || "").join(" "));
   showGlossary(p);
 }
 
@@ -1517,7 +1521,7 @@ function stripHtml(over = {}) {
       <div class="st-pill ${busy ? "busy" : ""}">${pill}</div>
       <div class="st-foot"><span class="chipx">Offline · on this computer</span><span class="chipx">${eta ? `ETA ${eta}` : `${fmt(s.words || 0)} words`}</span></div></div>
     <div class="card flow-card">${flowSvg(b, over)}</div>
-    <div class="card ak-card"><div class="hd"><span class="big">${fmt(over.aksharas ?? s.aksharas ?? 0)}</span><span class="cap">Aksharas read</span></div>
+    <div class="card ak-card"><div class="hd"><span class="big" id="akBig" data-v="${over.aksharas ?? s.aksharas ?? 0}" data-to="${over.aksharas ?? s.aksharas ?? 0}">${fmt(over.aksharas ?? s.aksharas ?? 0)}</span><span class="cap">Aksharas read</span></div>
       ${pageBars(s.page_aksharas || [], b.pages, over.reading || state.live?.shown)}</div>`;
 }
 function bindStrip() {
@@ -1527,8 +1531,13 @@ function bindStrip() {
 function renderStrip(over = {}) {
   const el = $("#strip");
   if (!el || !state.book) return;
-  el.innerHTML = stripHtml(over);
+  const html = stripHtml(over);
+  if (html === state.stripHtml) return;          // unchanged: keep the running pulses smooth
+  const big = $("#akBig"), prev = big ? +(big.dataset.v || 0) : 0;
+  el.innerHTML = state.stripHtml = html;
   bindStrip();
+  const nb = $("#akBig");
+  if (nb && prev) { nb.dataset.v = prev; nb.textContent = fmt(prev); countUp(nb, +nb.dataset.to, 1400); }
 }
 function flowSvg(b, over) {
   const S = bookStages(b, over);
@@ -1543,11 +1552,21 @@ function flowSvg(b, over) {
   const outs = [["pdf", "PDF · 6×9 print"], ["epub", "EPUB"], ["docx", "Word .docx"]];
   const oy = [12, 47, 82], ox = 478, OW = 140, OH = 26;
   const pub = S[4];
-  const wire = (i, a, z) => `<path class="wire ${S[i].s === "done" ? "on" : S[i].s === "active" ? "hot" : ""}" d="M${a} ${cy} L${z} ${cy}"/>`;
+  const busy = isRunning();
+  const target = S.findIndex(x => x.s === "active") >= 0 ? S.findIndex(x => x.s === "active") : (b.flagged && b.flags_open ? 3 : -1);
+  // a wire carries pulses when work flows through it now: up to the running step, or into Review when it waits for you
+  const pulse = (d, into, dur = 1.6) => {
+    if (!motion() || target < 0 || into > target) return "";
+    const cls = into === target ? (busy ? "hot" : "wait") : "flowing";
+    return [0, dur / 2].map(t => `<circle class="pulse ${cls}" r="2.6"><animateMotion dur="${dur}s" begin="-${t}s" repeatCount="indefinite" path="${d}"/></circle>`).join("");
+  };
+  const wire = (i, a, z) => { const d = `M${a} ${cy} L${z} ${cy}`;
+    return `<path class="wire ${S[i].s === "done" ? "on" : S[i].s === "active" ? "hot" : ""}" d="${d}"/>${pulse(d, i + 1)}`; };
   return `<svg class="flow" viewBox="0 0 640 120" preserveAspectRatio="xMidYMid meet" aria-label="Steps of this book">
-    <path class="wire ${b.ocr_done ? "on" : isRunning("ocr") ? "hot" : ""}" d="M18 ${cy} C 34 ${cy}, 36 ${cy}, ${xs[0]} ${cy}"/>
+    <path class="wire ${b.ocr_done ? "on" : isRunning("ocr") ? "hot" : ""}" d="M18 ${cy} C 34 ${cy}, 36 ${cy}, ${xs[0]} ${cy}"/>${pulse(`M18 ${cy} L${xs[0]} ${cy}`, 0, 1)}
     ${wire(0, xs[0] + W, xs[1])}${wire(1, xs[1] + W, xs[2])}${wire(2, xs[2] + W, xs[3])}
-    ${outs.map(([f], j) => `<path class="wire ${b[f] ? "on" : pub.s === "active" ? "hot" : ""}" d="M${xs[3] + W} ${cy} C ${xs[3] + W + 34} ${cy}, ${ox - 34} ${oy[j] + OH / 2}, ${ox} ${oy[j] + OH / 2}"/>`).join("")}
+    ${outs.map(([f], j) => { const d = `M${xs[3] + W} ${cy} C ${xs[3] + W + 34} ${cy}, ${ox - 34} ${oy[j] + OH / 2}, ${ox} ${oy[j] + OH / 2}`;
+      return `<path class="wire ${b[f] ? "on" : pub.s === "active" ? "hot" : ""}" d="${d}"/>${pub.s === "active" ? pulse(d, 4) : ""}`; }).join("")}
     <circle class="src" cx="16" cy="${cy}" r="5"/><text x="16" y="${cy + 22}" text-anchor="middle" style="fill:var(--ink-3);font:10.5px var(--ui)">Scan</text>
     ${S.slice(0, 4).map(node).join("")}
     ${outs.map(([f, l], j) => `<g class="nd ${b[f] ? "done click" : pub.s === "active" ? "active" : ""}" ${b[f] ? `data-act="open:book.${f}"` : ""}>
@@ -1621,12 +1640,33 @@ function renderTele() {
   const total = (b.timing || []).reduce((a, t) => a + (t.seconds || 0), 0);
   const [cap, cls] = teleCap(b);
   const decided = b.flags_total - b.flags_open;
-  el.innerHTML = `<div class="card tl-card"><div class="tl-clock"><b title="Total reading time">${clock(total)}</b><span class="cap ${cls}">${esc(cap)}</span></div>
+  const html = `<div class="card tl-card"><div class="tl-clock"><b title="Total reading time">${clock(total)}</b><span class="cap ${cls}">${esc(cap)}</span></div>
       <div class="lanes">${lanesHtml(b)}</div></div>
     <div class="card tl-card ring-card">${ringSvg(progressPct(b), "done")}
       <div class="kv"><div><b>${b.ocr_done}/${b.pages}</b><span>pages read</span></div><div><b>${s.avg_seconds ? dur(s.avg_seconds) : "–"}</b><span>per page</span></div>
         <div class="acc"><b>${b.flagged ? `${decided}/${b.flags_total}` : "–"}</b><span>words reviewed</span></div><div><b>${fmt((b.autofix_log || []).length)}</b><span>auto-clean fixes</span></div></div></div>
     <div class="card tl-card spd">${speedChart(b.timing, b.pages)}</div>`;
+  if (el.dataset.html === html) return;
+  const first = !el.dataset.html;
+  el.innerHTML = el.dataset.html = html;
+  if (first) sweepIn(el);
+}
+function sweepIn(root) {
+  // ring and lane bars grow from zero, numbers count up: once, when the view opens
+  if (!motion()) return;
+  $$(".dring .full[stroke-dasharray]", root).forEach(c => { const to = c.getAttribute("stroke-dashoffset"); c.style.transition = "none";
+    c.style.strokeDashoffset = 351.9; requestAnimationFrame(() => requestAnimationFrame(() => { c.style.transition = ""; c.style.strokeDashoffset = to; })); });
+  $$(".lane .tr i, .pbars i", root).forEach(i => { const w = i.style.width, h = i.style.height;
+    if (w) { i.style.width = "0"; requestAnimationFrame(() => requestAnimationFrame(() => { i.style.width = w; })); }
+    if (h) { i.style.height = "0"; requestAnimationFrame(() => requestAnimationFrame(() => { i.style.height = h; })); } });
+  $$(".dring .c b, .kv b, .dh-stats b, .ak-card .big", root).forEach(n => {
+    const m = n.textContent.trim().match(/^(\d+)(\/\d+|%)?$/);
+    if (!m || +m[1] < 2) return;
+    const to = +m[1], rest = m[2] || "", t0 = performance.now();
+    const step = t => { const k = Math.min(1, (t - t0) / 1000), e = 1 - Math.pow(1 - k, 3);
+      n.textContent = Math.round(to * e) + rest; if (k < 1) requestAnimationFrame(step); };
+    n.textContent = "0" + rest; requestAnimationFrame(step);
+  });
 }
 function liveTeleHtml() {
   return `<div class="card tl-card"><div class="tl-clock"><b id="nowClock">0:00</b><span class="cap" id="nowCap"></span></div>
@@ -1726,4 +1766,30 @@ async function showGlossary(p) {
   };
   show();
   if (motion() && G.length > 1) S.glossTimer = setInterval(() => { if (!$("#lvGloss") || S.shown !== p) return clearInterval(S.glossTimer); i = (i + 1) % G.length; show(); }, 7000);
+}
+
+function flyLetters(text) {
+  // a page was just read: some of its aksharas lift off the scan and land in the text
+  const img = $("#lvScan img"), dst = $("#lvText");
+  if (!img || !dst || !text) return;
+  const a = img.getBoundingClientRect(), z = dst.getBoundingClientRect();
+  const seg = typeof Intl.Segmenter === "function" ? [...new Intl.Segmenter("te", { granularity: "grapheme" }).segment(text)].map(x => x.segment) : [...text];
+  const te = seg.filter(c => /[\u0C05-\u0C39]/.test(c));
+  if (!te.length) return;
+  const n = Math.min(22, te.length);
+  for (let i = 0; i < n; i++) {
+    const ch = te[Math.floor(Math.random() * te.length)];
+    const el = document.createElement("span");
+    el.className = "flyer"; el.textContent = ch;
+    const x0 = a.left + a.width * (.1 + .8 * Math.random()), y0 = a.top + a.height * (.1 + .8 * Math.random());
+    const x1 = z.left + 40 + (z.width - 80) * Math.random(), y1 = z.top + 30 + Math.min(260, z.height - 60) * Math.random();
+    const mx = (x0 + x1) / 2, my = Math.min(y0, y1) - 60 - 60 * Math.random();
+    el.style.left = x0 + "px"; el.style.top = y0 + "px";
+    document.body.appendChild(el);
+    el.animate([
+      { transform: "translate(-50%,-50%) scale(.5)", opacity: 0 },
+      { transform: `translate(calc(-50% + ${mx - x0}px), calc(-50% + ${my - y0}px)) scale(1.5)`, opacity: 1, offset: .45 },
+      { transform: `translate(calc(-50% + ${x1 - x0}px), calc(-50% + ${y1 - y0}px)) scale(.8)`, opacity: 0 },
+    ], { duration: 1300 + 400 * Math.random(), delay: i * 70, easing: "cubic-bezier(.3,.6,.3,1)", fill: "both" }).onfinish = () => el.remove();
+  }
 }

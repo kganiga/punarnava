@@ -27,6 +27,8 @@ The app walks you through six steps for each book: **Read scans → Auto-clean �
 | 3b. Figures | Pictures/portraits/diagrams found by the layout stage cropped to `figures/`, kept out of the text, placed in every export | ✅ |
 | 3c. Proofread | Optional, off by default: local Gemma 4 E2B compares block image and text; code guardrails (≤2 chars/word, ఱ/ఁ never touched), every change logged | ✅ `--proofread` |
 | 4. Auto-fix | Unicode normalization, strip running headers/page numbers/stamps, join lines and cross-page paragraphs, keep verse lines. Every change logged | ✅ `punarnava autofix` |
+| 4b. Book lexicon | Learns the book's own words (`booklex.py`): rejoins words split at line ends (ఈశ్వ / రమ్మకు) using the book, the dictionaries and common Telugu; fixes a one-letter misread of a frequent book word only when that letter mix-up recurs in the book or you fixed it before, never ఱ/ఁ or ల/ళ, never a word Wikipedia knows. Automatic letter fixes appear in Review as "Fixed automatically" with the OCR reading one key away | ✅ |
+| 4c. Footnotes | Layout "Footnote" blocks, or a marked note at the page foot whose mark (*, †, 1, ౧, ¹) follows a word in the body, kept as `[^page-n]` notes; native footnotes in DOCX/EPUB (pandoc) and PDF (`\footnote` / Typst `#footnote`) | ✅ |
 | 5. Flag | High priority: stray vowel sign, Telugu+Latin mix, near-duplicate of a frequent word, previously corrected error. Low priority: unknown rare word | ✅ `punarnava flag` |
 | 6. Review | Desktop app: flagged word + scan crop (from IndicOCR block boxes), keyboard-driven, fix once or across the whole book, edit paragraphs | ✅ `punarnava.app` |
 | 7. Learn | Approved words and past corrections stored in `data/lexicon/` (handles 1900s spellings: ఱ, ఁ) | ✅ `punarnava approve` |
@@ -40,6 +42,7 @@ python -m punarnava autofix out/book1                         # clean/ + autofix
 python -m punarnava flag out/book1                            # flags.json (high-priority first)
 #   ...review: fix clean/*.md (review UI coming)...
 python -m punarnava approve out/book1                         # teach the lexicon
+python -m punarnava report out/book1                          # quality.html: pages to proofread first
 python -m punarnava publish out/book1 --title "..." --author "..."   # book.pdf/.epub/.docx/.md/.txt
 ```
 
@@ -75,6 +78,21 @@ Note the average seconds per page, then compare one output `.md` against its sca
 | Flagging: OCR errors caught | 13 of 14 flagged; the 3 debris errors flagged high; the right fix suggested for డగ్లస్, స్వేచ్ఛ, హంతకుడికి, హార్పర్‌తోనూ |
 | Flagging: correct text | 0 high-priority false alarms; ~55 low-priority (verb forms not yet in the word list) |
 | IndicOCR | Default: original weights, 0.1% akshara error on the real test page, ~160-320 s/page on an i7-10510U. Optional 8-bit GGUF build: 0.4%, ~80-150 s/page |
+
+## Book lexicon, measured (2026-12-12)
+
+On పత్తేదారు (1967 magazine, narrow columns, 13 pages OCR'd) and కొండపొలం (novel, 39 pages), with
+the full dictionaries: 46 words rejoined at line ends that auto-clean used to leave split
+(32 and 14). Each was checked: all 46 are correct (one wrong join, నా / చేతిలోని, was found and
+fixed during development). That is about 0.3% of characters on పత్తేదారు and 0.02% on
+కొండపొలం. About 24 split words remain on పత్తేదారు where both halves are real words (అయి / దారు).
+The letter-confusion fixer made **no** automatic changes on either book: no letter mix-up recurs
+in so few pages. Of the 7 words it suggests fixing, 6 look like real misreads from the text
+(వారిగారు, చాలిగారు for వాలిగారు were checked on the scan; one suggestion, for a misread running
+header, is itself the header's usual misreading) and 1 is a real word (రాసాల చేనిలో), which is
+why a word Wikipedia knows is never fixed automatically. On `tests/real_page` the CER is
+unchanged (0.06%). Footnote export is tested on constructed pages only: none of these books has
+footnotes.
 
 Low-priority noise drops as the lexicon learns and with the optional Wikipedia word list (`scripts/fetch_wordlists.sh`).
 

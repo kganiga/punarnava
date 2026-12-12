@@ -99,6 +99,9 @@ def blocks_to_markdown(page: dict) -> str:
             pass       # imprint lines the layout model calls "Folio" (ప్రథమ ముద్రణ, వెల...): keep
         elif b.get("type") in SKIP_TYPES or b.get("label") in SKIP_LABELS:
             continue
+        if b.get("label") == "Footnote":        # footnotes.py links it to its mark in the body
+            out.append("[^]: " + " ".join(l.strip() for l in text.split("\n") if l.strip()))
+            continue
         prefix = HEADING_LABELS.get(b.get("label"))
         lines = [l.strip() for l in text.split("\n") if l.strip()]
         if prefix and (len(lines) == 1 or (len(lines) <= 3 and len(text) <= 80)):

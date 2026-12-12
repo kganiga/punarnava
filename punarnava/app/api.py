@@ -582,7 +582,7 @@ class Api:
         """Clean the given pages (with the whole book's text as context) and replace their flags
         and review entries; other pages keep theirs."""
         texts = sorted((d / "text").glob("p[0-9][0-9][0-9][0-9].md"))
-        cleaned, log = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+        cleaned, log = self._autofix(texts)
         by_page = {int(f.stem[1:]): paras for f, paras in zip(texts, cleaned)}
         (d / "clean").mkdir(exist_ok=True)
         for n in pages:
@@ -600,7 +600,7 @@ class Api:
             _write_json(d / "review.json", review)
         self.dic.ready.wait(timeout=60)
         allp = self._clean_pages(d)
-        found = flagging.flag_book(allp, Lexicon(), self.dic, self._common())
+        found = flagging.flag_book(allp, Lexicon(), self.dic, self._common(), fixed=_book_fixes(d))
         keep = [f for f in old.get("flags", []) if f["page"] not in drop]
         add = [f for f in flagging.to_json(found) if f["page"] in drop]
         _write_json(d / "flags.json", {"summary": flagging.summary(found, [p for p in allp if p]),
@@ -621,7 +621,7 @@ class Api:
         if not new or not (d / "clean").exists():
             return
         texts = sorted((d / "text").glob("p*.md"))
-        cleaned, _ = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+        cleaned, _ = self._autofix(texts)
         by_page = {int(f.stem[1:]): paras for f, paras in zip(texts, cleaned)}
         for n in new:
             if n in by_page:
@@ -636,7 +636,7 @@ class Api:
         _write_json(d / "review.json", review)
         self.dic.ready.wait(timeout=60)
         pages = self._clean_pages(d)
-        fresh = flagging.flag_book(pages, Lexicon(), self.dic, self._common())
+        fresh = flagging.flag_book(pages, Lexicon(), self.dic, self._common(), fixed=_book_fixes(d))
         keep = [f for f in flags.get("flags", []) if f["page"] not in new]
         add = [f for f in flagging.to_json(fresh) if f["page"] in new]
         _write_json(d / "flags.json", {"summary": flagging.summary(fresh, pages),
@@ -704,7 +704,7 @@ class Api:
             if nxt.exists() and (d / "clean" / nxt.name).exists():
                 texts = sorted((d / "text").glob("p*.md"))
                 texts[texts.index(d / "text" / f"{name}.md")].write_text(md, encoding="utf-8")
-                cleaned, _ = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+                cleaned, _ = self._autofix(texts)
                 for f, paras in zip(texts, cleaned):
                     if f.name == nxt.name:
                         self._write_clean(d, int(f.stem[1:]), paras)
@@ -817,6 +817,12 @@ class Api:
             return None
         return lambda w: corpus.has(w, corpus.COMMON)
 
+    def _autofix(self, files) -> tuple:
+        """Auto-clean with every word list and this book's own vocabulary (booklex)."""
+        return autofix.autofix_book([f.read_text(encoding="utf-8") for f in files], self._known_word,
+                                    _wiki_has, self._common(), strong=self.dic.strong,
+                                    corrections=self.dic.lex.corrections)
+
     def _known_word(self, w: str) -> bool:
         """For auto-clean's line joins: a word list, or a known stem + ending."""
         lex = self.dic.lex
@@ -846,7 +852,7 @@ class Api:
             raise RuntimeError("Already cleaned. Re-running would discard review fixes; "
                                "confirm overwrite in the app.")
         self.job.report(0, 1, f"Cleaning {len(files)} pages...")
-        pages, log = autofix.autofix_book([f.read_text(encoding="utf-8") for f in files], self._known_word, _wiki_has)
+        pages, log = self._autofix(files)
         shutil.rmtree(d / "clean", ignore_errors=True)
         (d / "clean").mkdir()
         for f, paras in zip(files, pages):
@@ -862,7 +868,7 @@ class Api:
             raise RuntimeError("Run auto-fix first")
         self.job.report(0, 1, "Finding words to review...")
         self.dic.ready.wait(timeout=60)
-        flags = flagging.flag_book(pages, Lexicon(), self.dic, self._common())
+        flags = flagging.flag_book(pages, Lexicon(), self.dic, self._common(), fixed=_book_fixes(d))
         s = flagging.summary(flags, pages)
         _write_json(d / "flags.json", {"summary": s, "flags": flagging.to_json(flags)})
         (d / "review.json").unlink(missing_ok=True)
@@ -1071,6 +1077,20 @@ class Api:
 
     # ---------------- misc ----------------
 
+    def quality_report(self, book_id: str, open_it: bool = False):
+        """Write quality.html / quality.json (report.py) from the book's current state."""
+        from .. import report
+        d = self._book(book_id)
+        pages = self._clean_pages(d)
+        if not pages:
+            raise RuntimeError("Auto-clean the book first")
+        common = self._common()
+        known = lambda w: self._known_word(w) or bool(common and common(w))  # noqa: E731
+        r = report.write(d, pages, _read_json(d / "book.json", {}).get("title", ""), known)
+        if open_it:
+            self.open_path(book_id, "quality.html")
+        return {k: v for k, v in r.items() if k != "per_page"}
+
     def open_path(self, book_id: str, name: str = ""):
         p = self._book(book_id) / name if name else self._book(book_id)
         if not p.exists():
@@ -1131,6 +1151,12 @@ def _common_only(f: dict) -> bool:
     from .. import corpus
     return (f["priority"] == "low" and f["reason"] in ("unknown_rare", "near_common") and corpus.COMMON.exists()
             and corpus.has(f["word"], corpus.COMMON))
+
+
+def _book_fixes(d: Path) -> list:
+    """Letter fixes auto-clean made from this book's own evidence (autofix_log.json)."""
+    log = _read_json(d / "autofix_log.json", [])
+    return [e for e in log if isinstance(e, dict) and e.get("action") == "book_fix"]
 
 
 def _wiki_has(w: str) -> bool:

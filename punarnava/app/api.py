@@ -1069,12 +1069,27 @@ class Api:
         paras[f["para"]] = text[:s] + value + text[s + len(f["word"]):]
         self._write_clean(d, f["page"], paras)
 
-    def _replace_everywhere(self, d: Path, word: str, value: str):
+    def _replace_everywhere(self, d: Path, word: str, value: str) -> int:
         pat = regex.compile(WORD_EDGE.format(regex.escape(word)))
+        count = 0
         for n, paras in enumerate(self._clean_pages(d), 1):
-            new = [pat.sub(value, p) for p in paras]
+            new = []
+            for p in paras:
+                q, k = pat.subn(value, p)
+                new.append(q); count += k
             if new != paras:
                 self._write_clean(d, n, new)
+        return count
+
+    def replace_everywhere(self, book_id: str, word: str, value: str):
+        """Read & compare: replace a word typed by the user in every page of the cleaned text."""
+        d = self._book(book_id)
+        if not (d / "clean").exists():
+            raise ValueError("Auto-clean the book first: whole-book changes apply to the cleaned text")
+        value = unicodedata.normalize("NFC", value.strip())
+        if not value:
+            raise ValueError("Type the correct word first")
+        return {"count": self._replace_everywhere(d, unicodedata.normalize("NFC", word), value)}
 
     # ---------------- misc ----------------
 

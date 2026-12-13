@@ -499,7 +499,7 @@ html[data-theme="dark"] .ok-btn { border-color: rgba(47,211,164,.5); }
 
 /* small all-caps card labels, as on instrument panels */
 .cap { font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-3); font-weight: 600; }
-.wrap.studio-wrap { max-width: 1500px; padding: 14px 16px 40px; }
+.wrap.studio-wrap { max-width: 1840px; padding: 14px 16px 40px; }
 
 /* ---------- top status strip ---------- */
 .strip { display: grid; grid-template-columns: minmax(250px, 1fr) minmax(380px, 1.9fr) minmax(280px, 1.15fr); gap: 10px; }
@@ -723,3 +723,97 @@ html[data-theme="paper"] .flyer { color: var(--accent); text-shadow: none; }
 .flow .nd.wait rect { animation: waitglow 2.4s ease-in-out infinite; }
 @keyframes waitglow { 50% { filter: drop-shadow(0 0 6px rgba(240,100,60,.55)); } }
 body.calm .flyer { display: none; }
+
+/* =====================================================================
+   One scroll model. Overview, dictionary, queue: the page scrolls, nothing inside it does.
+   Live reading and Read & compare: the screen fits the window and only the panes
+   (scan, text, dictionary) scroll, each on its own.
+   ===================================================================== */
+main.fit { overflow: hidden; }
+#main.fit { height: 100%; display: flex; flex-direction: column; padding-bottom: 12px; }
+#main.fit > div { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#main.fit .strip { flex: none; }
+#main.fit .stage-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-bottom: 12px; }
+#main.fit #tabBody { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#main.fit .tele { flex: none; }
+#main.fit #below { flex: none; display: flex; gap: 18px; }
+#main.fit #below details { margin: 8px 4px 0; }
+#main.fit #below .pages-panel[open] { flex: 1; }
+#main.fit #below .pages-grid { max-height: 84px; overflow: auto; }
+#main.fit #below .ticker { max-height: 84px; }
+#main.fit .studio-bar { flex: none; margin: 10px 0 8px; }
+#main.fit .studio { flex: 1; min-height: 0; height: auto; }
+#main.fit .studio .scan-col .scan { height: auto; }
+.studio .scan-col, .studio .text-col { min-height: 0; }
+.studio .scan-col { display: flex; flex-direction: column; }
+.studio .scan-col .scan { flex: 1; min-height: 0; }
+.studio .text-col { display: flex; flex-direction: column; }
+.studio .text-col .text { flex: 1; min-height: 0; overflow: auto; }
+
+/* zoomable scan: the image is sized by fitScan(); the pane scrolls */
+.scan.zoomable { overflow: auto; display: block !important; padding: 12px !important; position: relative; top: 0 !important; max-height: none; }
+.scan.zoomable .sv { margin: 0 auto; width: auto; }
+.scan.zoomable .sv img, .studio .scan .sv img { width: 100%; max-width: none; max-height: none; }
+.scan.zoomable.pannable { cursor: grab; }
+.scan.zoomable.dragging { cursor: grabbing; user-select: none; }
+.scan.zoomable.dragging .blk { pointer-events: none; }
+.seg.zoom button { padding: 4px 9px; font-size: 12px; }
+.seg.zoom button.on { background: var(--paper-3); color: var(--ink); font-weight: 600; }
+.seg.zoom .zl { font-size: 11px; color: var(--ink-3); min-width: 38px; text-align: center; font-weight: 500; align-self: center; }
+.col-h { gap: 8px; }
+.col-h .seg { padding: 2px; }
+
+/* Read & compare: three panes */
+.cmp-nav { margin: 10px 0 6px; flex: none; }
+#main .lg { flex: none; }
+#main.fit .cmp { flex: 1; min-height: 0; margin-top: 8px; grid-template-columns: 1fr 1fr 300px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; gap: 0; background: var(--stage); align-items: stretch; }
+.cmp .pane { min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); min-width: 0; }
+.cmp .pane:last-child { border-right: 0; }
+.cmp .col-h { display: flex; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line); flex: none; }
+.cmp .scan { border: 0; border-radius: 0; background: transparent; flex: 1; min-height: 0; }
+.cmp .scan.zoomable .sv img { box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+.cmp .text { flex: 1; min-height: 0; overflow: auto; padding: 12px 14px; }
+.cmp .text p { background: var(--card); }
+.cmp .dict-pane { overflow: auto; padding: 12px; }
+.cmp .dict-pane .dict { box-shadow: none; }
+.fix-row { display: flex; gap: 6px; }
+.fix-row input { flex: 1; min-width: 0; font-size: 18px; padding: 6px 10px; }
+.fix-all { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+.fix-all input { width: auto; margin: 0; }
+.dict .typed { margin-top: 10px; padding: 10px; border-radius: 10px; background: var(--paper-2); border: 1px solid var(--line); }
+
+/* smaller windows: 1366×768, and 125% / 150% Windows scaling */
+@media (max-width: 1280px) {
+  .app { grid-template-columns: 216px 1fr; }
+  .brand p { display: none; }
+  .side-actions button { padding: 6px 10px; font-size: 13px; }
+  #main.fit .cmp { grid-template-columns: 1fr 1fr 250px; }
+  .stage-panel { padding: 10px 12px 12px; }
+  .stage-panel > .head h2 { font-size: 22px; }
+}
+@media (max-width: 1100px) {
+  #main.fit .cmp { grid-template-columns: 1fr 1fr; }
+  #main.fit .cmp .dict-pane { display: none; }
+  #main.fit .cmp .dict-pane.open { display: block; position: absolute; right: 22px; bottom: 22px; width: 300px; max-height: 70%; z-index: 20; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
+  .stage-panel > .head .row button.ghost { padding: 6px 8px; }
+  .stage-panel > .head .by { display: none; }
+}
+@media (max-height: 860px) {
+  .strip .card { padding: 8px 12px; }
+  .st-card { gap: 4px; }
+  .st-card .st-foot { display: none; }
+  .st-pill { padding: 5px 12px; font-size: 13px; }
+  .flow { height: 78px; }
+  .pbars { height: 34px; margin-top: 4px; }
+  .ak-card .big { font-size: 22px; }
+  #main.fit .tele { display: none; }
+  .stage-panel { margin-top: 8px; }
+  .stage-panel > .head h2 { font-size: 21px; }
+  .side-foot { gap: 4px; padding: 6px 14px; }
+  .brand { padding: 12px 14px 6px; }
+}
+@media (max-height: 640px) {
+  #main.fit .strip { display: none; }
+  .studio-wrap { padding-top: 8px !important; }
+  aside { overflow: auto; } aside .books { flex: none; overflow: visible; }
+}

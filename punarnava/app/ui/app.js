@@ -254,7 +254,7 @@ async function openBook(id, tab) {
 function renderBook(enter) {
   const b = state.book;
   $("#main").classList.add("studio-wrap");
-  if (!b) { renderHome(); return; }
+  if (!b) { $("#main").classList.remove("fit"); $("#mainScroll").classList.remove("fit"); renderHome(); return; }
   const tabs = [["overview", "Overview"], ["live", "Live reading"], ["compare", "Read & compare"]];
   $("#main").innerHTML = `<div class="${enter ? "view-enter" : ""}">
     <div class="strip" id="strip">${state.stripHtml = stripHtml()}</div>
@@ -272,6 +272,8 @@ function renderBook(enter) {
   $("#editBtn").onclick = editDialog;
   $("#addAuthor") && ($("#addAuthor").onclick = e => { e.preventDefault(); editDialog(); });
   $("#reviewTop").onclick = () => openReview();
+  $("#main").classList.toggle("fit", state.tab !== "overview");      // work screens fit the window; the overview scrolls as a page
+  $("#mainScroll").classList.toggle("fit", state.tab !== "overview");
   ({ overview: renderOverview, live: renderLive, compare: renderCompare })[state.tab]();
   if (state.tab === "overview") renderTele();
 }
@@ -565,8 +567,8 @@ function renderLive() {
       <div class="row" id="liveBtns">${liveButtons()}</div>
     </div>
     <div class="studio">
-      <div class="scan-col"><div class="col-h"><span class="cap">Original scan</span><span class="tiny muted" id="lvScanNote"></span></div>
-        <div class="scan" id="lvScan"><div class="none">The scan of each page appears here as soon as it is read.</div></div></div>
+      <div class="scan-col"><div class="col-h"><span class="cap">Original scan</span><span class="tiny muted grow" id="lvScanNote"></span>${zoomTools()}</div>
+        <div class="scan zoomable" id="lvScan"><div class="none">The scan of each page appears here as soon as it is read.</div></div></div>
       <div class="text-col ${prefs.text_paper ? "paper" : ""}" id="lvCol"><div class="col-h"><span class="cap">Emerging Unicode text · <span class="te">పునర్నవ</span></span><span class="tiny muted" id="lvChars"></span></div>
         <div class="text plain" id="lvText"><p class="muted">Its text appears here, beside it. Hover a paragraph to see where it is on the scan.</p></div>
         <div class="gloss" id="lvGloss"></div></div>
@@ -576,6 +578,7 @@ function renderLive() {
       <div class="pages-grid" id="pgrid"></div></details>
     <details class="logbox"><summary>Log</summary><pre class="ticker" id="ticker"></pre></details>`;
   $(".pages-panel").ontoggle = e => { state.live.gridOpen = e.target.open; };
+  initZoomable($("#lvScan"));
   $("#tele").innerHTML = liveTeleHtml();
   sweepIn($("#tele"));
   bindTextTools();
@@ -809,10 +812,12 @@ function wordsHtml(text, tokens, marks = {}, range = null) {
   }
   return out + esc(text.slice(pos));
 }
-function dictCard(L, { compareTo, onUse } = {}) {
+function dictCard(L, { compareTo, onUse, typed } = {}) {
   const ref = compareTo ? new Set(compareTo) : null;
   return `<div class="dict rv-card">
     <div class="row"><div class="word grow">${esc(L.word)}</div><button class="ghost small copy-w" title="Copy this word (Ctrl+C)">Copy</button><span class="status-badge ${L.status}">${STATUS[L.status]}</span></div>
+    ${typed ? `<div class="sec typed"><h5>Change this word</h5><div class="fix-row"><input class="te" id="dFix" value="${esc(L.word)}" spellcheck="false" aria-label="Correct word"><button class="primary" id="dFixGo">Replace</button></div>
+      <label class="tiny muted fix-all"><input type="checkbox" id="dFixAll" ${state.book?.cleaned ? "" : "disabled"}> every “${esc(L.word)}” in the book${state.book?.cleaned ? (L.in_book > 1 ? ` (${L.in_book}×)` : "") : " (after auto-clean)"}</label></div>` : ""}
     <div class="aks">${L.aksharas.map((a, i) => `<span class="ak ${ref && !ref.has(a) ? "diff" : ""}" style="animation-delay:${i * 40}ms">${esc(a)}</span>`).join("")}</div>
     ${L.stem ? `<div class="sec"><h5>Breakdown</h5><span class="te" style="font-size:17px">${esc(L.stem.stem)}</span> <span class="muted">+</span> <span class="pill blue te" style="font-size:14px">${esc(L.stem.ending)}</span></div>` : ""}
     <div class="sec"><h5>Found in</h5>${L.sources.length ? `<div class="row">${L.sources.map(s => `<span class="pill ok">${esc(s)}</span>`).join("")}</div>` : `<span class="small muted">no word list${L.in_book ? `, but appears ${L.in_book}× in this book` : ""}</span>`}</div>
@@ -835,6 +840,16 @@ function bindDict(root, L, { onUse, confirm } = {}) {
     $("#useNo", ask).onclick = () => { ask.hidden = true; b.classList.remove("picked"); };
     $("#useYes", ask).focus();
   });
+  const fx = $("#dFix", root);
+  if (fx && onUse) {
+    const go = () => {
+      const v = fx.value.trim();
+      if (!v || v === L.word) { fx.focus(); fx.select(); return; }
+      onUse(v, $("#dFixAll", root)?.checked);
+    };
+    $("#dFixGo", root).onclick = go;
+    fx.onkeydown = e => { if (e.key === "Enter") go(); e.stopPropagation(); };
+  }
   const a = $("#dApprove", root);
   if (a) a.onclick = async () => { await api("approve_word", L.word); toast(`“${L.word}” added to your lexicon`); a.disabled = true; };
 }
@@ -845,9 +860,14 @@ async function showLookup(root, word, opts = {}) {
   const cp = $(".copy-w", root); if (cp) cp.onclick = () => copyText(L.word);
 }
 
-async function replaceInCompare(C, word, at, value) {
+async function replaceInCompare(C, word, at, value, everywhere = false) {
   // only on the user's click: swaps this one word in the page text, with Undo
   try {
+    if (everywhere) {
+      if (!await confirmBox("Replace in the whole book?", `Every “${esc(word)}” in the book becomes “${esc(value)}”. To undo, replace it back the same way.`, "Replace all", false)) return;
+      const r = await api("replace_everywhere", state.current, word, value);
+      await loadCompare(); toast(`Replaced ${r.count} × “${word}” with “${value}”`); return;
+    }
     const r = await api("replace_word", state.current, C.page, at.para, at.start, word, value);
     await loadCompare();
     toast(`Replaced “${word}” with “${value}”`, { label: "Undo", run: async () => {
@@ -866,9 +886,13 @@ async function renderCompare() {
     <button id="cReread" class="ghost" title="Read this page again with the latest OCR fixes">${ic("undo")} Read this page again</button></div>
     <div class="lg"><span><span class="w unknown">ఉదా</span> not in dictionary</span><span><span class="w inflected">ఉదా</span> known + ending</span>
       <span><span class="w flag-high">ఉదా</span> flagged high</span><span><span class="w flag-low">ఉదా</span> flagged low</span><span><span class="w fixed">ఉదా</span> fixed</span><span>· click a word: it is outlined on the scan and looked up</span></div>
-    <div class="cmp" style="margin-top:12px"><div class="scan" id="cScan"><div class="skeleton" style="height:520px"></div></div>
-      <div class="text" id="cText"><div class="skeleton" style="height:300px"></div></div>
-      <div id="cDict"><div class="dict"><p class="small muted">Click a word in the text to see its dictionary check.</p></div></div></div>`;
+    <div class="cmp"><div class="pane"><div class="col-h"><span class="cap grow">Original scan</span>${zoomTools()}</div>
+        <div class="scan zoomable" id="cScan"><div class="skeleton" style="height:520px"></div></div></div>
+      <div class="pane"><div class="col-h"><span class="cap grow">Text · click a word to check or change it</span>${textTools(false)}</div>
+        <div class="text" id="cText"><div class="skeleton" style="height:300px"></div></div></div>
+      <div class="pane dict-pane" id="cDict"><div class="dict"><p class="small muted">Click a word in the text to see its dictionary check, or to type a correction.</p></div></div></div>`;
+  initZoomable($("#cScan")); bindTextTools($(".cmp"));
+  $("#cScan").addEventListener("click", () => $("#cDict").classList.remove("open"));
   const go = p => { state.cmpPage = Math.max(1, Math.min(p, +$("#cRange").max)); loadCompare(); };
   $("#cPrev").onclick = () => go(state.cmpPage - 1); $("#cNext").onclick = () => go(state.cmpPage + 1);
   $("#cReread").onclick = () => state.cmp && rereadPages([state.cmp.number || state.cmp.page]);
@@ -887,7 +911,7 @@ async function loadCompare() {
   $("#cPic").innerHTML = `${ic("page")} ${isPic ? "Read as text instead" : "Keep as picture"}`; $("#cRange").max = C.pages; $("#cRange").value = C.page;
   const byPara = {};
   C.flags.forEach(f => { (byPara[f.para] ||= {})[f.start] = f.decision ? "fixed" : f.priority === "high" ? "flag-high" : "flag-low"; });
-  renderPair($("#cScan"), $("#cText"), C, { marks: byPara, onWord: (w, at) => showLookup($("#cDict"), w, { onUse: v => replaceInCompare(C, w, at, v), confirm: true }) });
+  renderPair($("#cScan"), $("#cText"), C, { marks: byPara, onWord: (w, at) => ($("#cDict").classList.add("open"), showLookup($("#cDict"), w, { onUse: (v, all) => replaceInCompare(C, w, at, v, all), confirm: true, typed: true })) });
   const P = C.proofread;
   if (P && P.changes) {
     const acc = P.changes.filter(c => c.status === "accepted"), rej = P.changes.filter(c => c.status !== "accepted");
@@ -1728,8 +1752,8 @@ function renderHome() {
   $("#homeAdd").onkeydown = e => { if (e.key === "Enter" || e.key === " ") addBookDialog(); };
 }
 
-function textTools() {
-  const dark = document.documentElement.dataset.theme !== "paper";
+function textTools(paperSwitch = true) {
+  const dark = paperSwitch && document.documentElement.dataset.theme !== "paper";
   return `<div class="seg" title="Text size"><button data-ts="-1">A−</button><button data-ts="1">A+</button></div>
     ${dark ? `<div class="seg" title="Text panel colours"><button data-tp="0" class="${prefs.text_paper ? "" : "on"}">Dark</button><button data-tp="1" class="${prefs.text_paper ? "on" : ""}">Paper</button></div>` : ""}`;
 }
@@ -1792,4 +1816,70 @@ function flyLetters(text) {
       { transform: `translate(calc(-50% + ${x1 - x0}px), calc(-50% + ${y1 - y0}px)) scale(.8)`, opacity: 0 },
     ], { duration: 1300 + 400 * Math.random(), delay: i * 70, easing: "cubic-bezier(.3,.6,.3,1)", fill: "both" }).onfinish = () => el.remove();
   }
+}
+
+/* ---------- scan zoom: fit width (default), whole page, or zoomed in; drag or scroll to move ---------- */
+function zoomTools() {
+  return `<div class="seg zoom" title="Scan size. Ctrl + mouse wheel zooms, drag to move."><button data-z="page" title="Show the whole page">Page</button><button data-z="width" title="Fit the page width">Width</button>
+    <button data-z="-" title="Smaller" aria-label="Smaller">−</button><b class="zl"></b><button data-z="+" title="Larger" aria-label="Larger">+</button></div>`;
+}
+function zoomState() { return state.zoom || (state.zoom = { mode: prefs.scan_fit === "page" ? "page" : "width", z: 1 }); }
+function setZoom(mode, z) {
+  const Z = zoomState();
+  if (mode) { Z.mode = mode; Z.z = 1; api("set_pref", "scan_fit", mode).catch(() => {}); }
+  if (z) Z.z = Math.max(.5, Math.min(4, z));
+  $$(".zoomable").forEach(fitScan);
+}
+function fitScan(el) {
+  const sv = $(".sv", el), img = sv && $("img", sv), Z = zoomState();
+  $$(".seg.zoom", el.parentElement).forEach(t => {
+    $$("[data-z]", t).forEach(b => b.classList.toggle("on", b.dataset.z === Z.mode && Z.z === 1));
+    $(".zl", t).textContent = Math.round(Z.z * 100) + "%";
+  });
+  if (!img) return;
+  const go = () => {
+    const cw = el.clientWidth - 24, ch = el.clientHeight - 24;
+    const r = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : .7;
+    const w = (Z.mode === "page" ? Math.min(cw, ch * r) : cw) * Z.z;
+    sv.style.width = Math.max(120, Math.round(w)) + "px";
+    el.classList.toggle("pannable", el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2);
+  };
+  if (img.complete && img.naturalWidth) go(); else img.addEventListener("load", go, { once: true });
+}
+function initZoomable(el) {
+  if (!el) return;
+  new ResizeObserver(() => fitScan(el)).observe(el);
+  new MutationObserver(() => fitScan(el)).observe(el, { childList: true });
+  $$(".seg.zoom [data-z]", el.parentElement).forEach(b => b.onclick = () => {
+    const z = b.dataset.z, Z = zoomState();
+    if (z === "+" || z === "-") {
+      const cx = (el.scrollLeft + el.clientWidth / 2) / el.scrollWidth, cy = (el.scrollTop + el.clientHeight / 2) / el.scrollHeight;
+      setZoom(null, Z.z * (z === "+" ? 1.25 : .8));
+      el.scrollLeft = cx * el.scrollWidth - el.clientWidth / 2; el.scrollTop = cy * el.scrollHeight - el.clientHeight / 2;
+    } else setZoom(z);
+  });
+  el.addEventListener("wheel", e => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const r = el.getBoundingClientRect(), Z = zoomState();
+    const px = (el.scrollLeft + e.clientX - r.left) / el.scrollWidth, py = (el.scrollTop + e.clientY - r.top) / el.scrollHeight;
+    setZoom(null, Z.z * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
+    el.scrollLeft = px * el.scrollWidth - (e.clientX - r.left); el.scrollTop = py * el.scrollHeight - (e.clientY - r.top);
+  }, { passive: false });
+  // drag to move a zoomed scan; a click without movement still reaches the paragraph boxes
+  let drag = null;
+  el.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || !el.classList.contains("pannable")) return;
+    drag = { x: e.clientX, y: e.clientY, l: el.scrollLeft, t: el.scrollTop, moved: false };
+  });
+  el.addEventListener("pointermove", e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!drag.moved) { drag.moved = true; el.setPointerCapture(e.pointerId); el.classList.add("dragging"); }
+    el.scrollLeft = drag.l - dx; el.scrollTop = drag.t - dy;
+  });
+  const end = e => { if (drag?.moved) { el.classList.remove("dragging"); el.addEventListener("click", ev => ev.stopPropagation(), { capture: true, once: true }); } drag = null; };
+  el.addEventListener("pointerup", end); el.addEventListener("pointercancel", () => { drag = null; el.classList.remove("dragging"); });
+  fitScan(el);
 }

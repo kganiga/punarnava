@@ -270,3 +270,15 @@ def test_status_strip_and_page_glossary(api, tmp_path):
     g = api.page_glossary(b, 1)
     assert [e["meaning"] for e in g if e["headword"] == telugu.key(word)] == ["A test meaning."]
     assert api.page_glossary(b, 99) == []
+
+
+def test_replace_everywhere_typed_word(api, tmp_path):
+    b = _ready_book(api, tmp_path)
+    d = api._book(b)
+    text = lambda: "".join(p.read_text(encoding="utf-8") for p in sorted((d / "clean").glob("p*.md")))
+    n = text().count("ఆగలేదు")
+    assert n >= 2
+    assert api.replace_everywhere(b, "ఆగలేదు", "ఆగిపోలేదు")["count"] == n
+    assert "ఆగలేదు" not in text() and text().count("ఆగిపోలేదు") == n
+    with pytest.raises(ValueError):
+        api.replace_everywhere(b, "ఆగిపోలేదు", "  ")

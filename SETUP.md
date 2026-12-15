@@ -17,10 +17,10 @@ It does, in order (safe to rerun; finished steps are skipped):
 | 2 | `.venv` with CPU-only PyTorch and the app's packages (pandoc comes bundled via `pypandoc_binary`) |
 | 3 | Word lists (Hunspell, Subtitles) and dictionaries (C.P. Brown, Janapada, Wiktionary) |
 | 4 | Runs the tests |
-| 5 | IndicOCR: the 8-bit build (~1.1 GB, no account needed), plus the original weights (~1.9 GB) if you are logged in to Hugging Face. See below |
+| 5 | IndicOCR: the 8-bit build (~1.1 GB, no account needed), plus the original weights (~1.9 GB): asks once for a Hugging Face token, or takes a copied folder. No login is saved. See below |
 | 6 | LuaLaTeX for the print PDF: TinyTeX (~75 MB download, ~300 MB on disk) into `data\TinyTeX\`, SHA-256 checked, plus the LaTeX packages the book template needs. Offline afterwards |
 | 7 | Optional proofreader: Gemma 4 E2B (Google's QAT Q4_0 GGUF + vision projector, ~4.3 GB, Apache-2.0, no login) into `data\proofread\`, SHA-256 checked. **Off** until you switch it on |
-| 8 | **Punarnava** shortcuts on the Desktop and in the Start menu |
+| 8 | **Punarnava** shortcuts on the Desktop and in the Start menu, tagged so the running app shows its own icon and name in the taskbar (not Python's) |
 
 **Check:** the output says `NN passed`, `IndicOCR ready`, `LuaLaTeX ok` and `Proofreader ready`.
 
@@ -158,10 +158,22 @@ All of it lands in `data\indicocr\` inside the app folder. Built with IndicOCR f
 Both make the same real mistake (హార్పర్ → హార్వర్). The original is ~2.5-3.7x slower for about
 2 fewer words to fix per page: roughly 14-20 hours instead of 5-6 for a 250-page book.
 
-**Original weights (one-time setup on a new machine):** accept the license at
-https://huggingface.co/bodhan-ai/indic-ocr (fill in the short form), make a Read token at
-https://huggingface.co/settings/tokens, run `.venv\Scripts\hf.exe auth login` and paste it, then run
-`install.bat` again. They are stored in `%USERPROFILE%\.cache\huggingface\hub\` and work offline after that.
+**Original weights (once per computer, nothing is logged in).** `install.bat` takes them from the
+first of these that it finds, and checks every file against the official hashes at `cd50d301`:
+
+1. A copy of the model folder: `data\indicocr\original\` from another Punarnava install (or a
+   Hugging Face snapshot of `bodhan-ai/indic-ocr`), placed as `indic-ocr-original\` next to
+   `install.bat`, or given with `install.bat -ModelsFrom D:\copy`. The license allows passing on
+   copies; keep the LICENSE files in the folder.
+2. This computer's Hugging Face cache, if the model was downloaded here before.
+3. A download with a Hugging Face **read** token. The installer stops and asks for it:
+   sign in at https://huggingface.co, accept the conditions at https://huggingface.co/bodhan-ai/indic-ocr
+   (short form), make a token at https://huggingface.co/settings/tokens (type Read, or fine-grained
+   with read access to that one repo) and paste it. It is used for this download only and is never
+   saved. Press Enter without a token to skip; the 8-bit model is used until you rerun `install.bat`.
+   (A token in `hf_token.txt` next to `install.bat` is used without asking; git ignores that file.)
+
+To verify an install: `.venv\Scripts\python.exe scripts\setup_original.py --check` verifies the install.
 
 ## Where things live
 
@@ -174,7 +186,7 @@ https://huggingface.co/settings/tokens, run `.venv\Scripts\hf.exe auth login` an
 | IndicOCR 8-bit models + llama.cpp | `data\indicocr\` in the app folder |
 | LuaLaTeX (TinyTeX) | `data\TinyTeX\` in the app folder |
 | Proofreader model (optional) | `data\proofread\` in the app folder |
-| IndicOCR original weights | `%USERPROFILE%\.cache\huggingface\hub\models--bodhan-ai--indic-ocr\` |
+| IndicOCR original weights | `data\indicocr\original\` in the app folder (older installs: the Hugging Face cache) |
 
 ## Overnight runs on the Flex 5
 

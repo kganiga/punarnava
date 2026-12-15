@@ -6,7 +6,11 @@
 #   -SkipLatex      don't install TinyTeX/LuaLaTeX (the print PDF then uses Typst)
 #   -SkipProofread  don't download the optional Gemma 4 proofreader (~4.3 GB)
 #   -SkipShortcut   don't create the Desktop / Start menu shortcuts
-param([switch]$SkipOCR, [switch]$SkipLatex, [switch]$SkipProofread, [switch]$SkipShortcut)
+#   -ModelsFrom D:\copy   take the original IndicOCR weights from a folder instead of downloading
+# Original IndicOCR weights: the installer asks for a Hugging Face read token if it needs one (or
+# reads hf_token.txt next to install.bat), or takes a copy of the model folder from .\indic-ocr-original\
+# or -ModelsFrom (see SETUP.md). Without either, the 8-bit model is used.
+param([switch]$SkipOCR, [switch]$SkipLatex, [switch]$SkipProofread, [switch]$SkipShortcut, [string]$ModelsFrom = '')
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -63,20 +67,38 @@ Step '4/8 Tests'
 if ($LASTEXITCODE -ne 0) { Write-Warning 'Some tests failed: see above. Send the output to Claude.' }
 
 # ---------------------------------------------------------------- 5. IndicOCR
-Step '5/8 IndicOCR for CPU (~1.1 GB once; no login needed)'
+Step '5/8 IndicOCR: 8-bit build (~1.1 GB) + original weights (~1.9 GB), no login on this PC'
 if ($SkipOCR) {
     Write-Host 'Skipped (-SkipOCR). Later: .venv\Scripts\python.exe scripts\setup_indicocr.py'
 } else {
     & $vpy scripts\setup_indicocr.py
     if ($LASTEXITCODE -ne 0) { Write-Warning 'IndicOCR setup failed: see the error above. Rerun install.bat to retry (downloads resume).' }
-    # Original (official) weights: the default when present. Needs Hugging Face access (SETUP.md).
-    if ($env:HF_TOKEN -or (Test-Path (Join-Path $env:USERPROFILE '.cache\huggingface\token'))) {
-        Write-Host '  Original IndicOCR weights (~1.9 GB once) ...'
-        & $vpy -c "from huggingface_hub import snapshot_download as d; print('  ' + d('bodhan-ai/indic-ocr'))"
-        if ($LASTEXITCODE -ne 0) { Write-Warning 'Original weights not downloaded (no access yet?). OCR will use the 8-bit model.' }
-    } else {
-        Write-Host '  Not logged in to Hugging Face: OCR will use the 8-bit model. For the original weights see SETUP.md.'
+    # Original (official) weights: the default when present. No Hugging Face login on this
+    # computer: copied from -ModelsFrom / an 'indic-ocr-original' folder / this PC's HF cache, or
+    # downloaded with the read token in hf_token.txt. Every file is checked against the official hashes.
+    Write-Host '  Original IndicOCR weights (~1.9 GB once) ...'
+    $origArgs = @()
+    if ($ModelsFrom) { $origArgs = @('--from', $ModelsFrom) }
+    & $vpy scripts\setup_original.py @origArgs
+    $tries = 0
+    while (($LASTEXITCODE -eq 3 -or $LASTEXITCODE -eq 4) -and $tries -lt 3) {
+        $tries++
+        Write-Host ''
+        Write-Host '  The original IndicOCR model needs a free Hugging Face read token (asked once; never saved).' -ForegroundColor Yellow
+        Write-Host '   1. Sign in at https://huggingface.co and accept the conditions at'
+        Write-Host '      https://huggingface.co/bodhan-ai/indic-ocr  (short form, approved at once)'
+        Write-Host '   2. Make a token at https://huggingface.co/settings/tokens'
+        Write-Host '      (type "Read", or fine-grained with read access to bodhan-ai/indic-ocr)'
+        Write-Host '   3. Paste it below. Press Enter with nothing to skip: the 8-bit model works without it.'
+        $sec = Read-Host '  Token' -AsSecureString
+        $tok = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)).Trim()
+        if (-not $tok) { Write-Host '  Skipped.'; break }
+        $env:HF_TOKEN = $tok
+        & $vpy scripts\setup_original.py @origArgs
+        Remove-Item Env:HF_TOKEN -ErrorAction SilentlyContinue
+        $tok = $null
     }
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Original weights not installed. OCR will use the 8-bit model; rerun install.bat any time to add them (downloads resume).' }
 }
 
 # ---------------------------------------------------------------- 6. LuaLaTeX
@@ -102,6 +124,37 @@ Step '8/8 Shortcuts'
 if ($SkipShortcut) {
     Write-Host 'Skipped (-SkipShortcut).'
 } else {
+    # The shortcut carries the same AppUserModelID the app sets on itself (punarnava/app/main.py),
+    # so Windows shows the running window as "Punarnava" with its icon, not as Python.
+    $appIdCode = @'
+using System;
+using System.Runtime.InteropServices;
+public static class PunarnavaLnk {
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public struct PropertyKey { public Guid fmtid; public uint pid; }
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    public struct PropVariant { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        void GetCount(out uint c); void GetAt(uint i, out PropertyKey k);
+        void GetValue(ref PropertyKey k, out PropVariant v); void SetValue(ref PropertyKey k, ref PropVariant v);
+        void Commit();
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr bc, int flags, ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+    public static void SetAppId(string lnk, string appId) {
+        Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+        IPropertyStore store;
+        SHGetPropertyStoreFromParsingName(lnk, IntPtr.Zero, 2 /* GPS_READWRITE */, ref iid, out store);
+        PropertyKey key = new PropertyKey { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };
+        PropVariant v = new PropVariant { vt = 31 /* VT_LPWSTR */, p = Marshal.StringToCoTaskMemUni(appId) };
+        try { store.SetValue(ref key, ref v); store.Commit(); }
+        finally { Marshal.FreeCoTaskMem(v.p); Marshal.ReleaseComObject(store); }
+    }
+}
+'@
+    try { Add-Type -TypeDefinition $appIdCode -ErrorAction Stop } catch { Write-Warning "Taskbar identity helper not available: $_" }
     $shell = New-Object -ComObject WScript.Shell
     $targets = @(
         [Environment]::GetFolderPath('Desktop'),
@@ -116,6 +169,8 @@ if ($SkipShortcut) {
         $ico = Join-Path $PSScriptRoot 'scripts\punarnava.ico'
         if (Test-Path $ico) { $lnk.IconLocation = $ico }
         $lnk.Save()
+        try { [PunarnavaLnk]::SetAppId($lnk.FullName, 'Punarnava.Desktop') }
+        catch { Write-Warning "Shortcut works, but Windows may group the window under Python: $_" }
         Write-Host "  $($lnk.FullName)"
     }
 }

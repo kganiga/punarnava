@@ -4,7 +4,8 @@ Built with IndicOCR from Bodhan AI / AI4Bharat (Indic Open Model License v1.0).
 
 Two backends, picked by load() / PUNARNAVA_OCR_BACKEND:
   1. "original" (default when downloaded): the official bodhan-ai/indic-ocr weights (PyTorch, fp32
-     on CPU), from the local Hugging Face cache or PUNARNAVA_INDICOCR_ORIGINAL. Most accurate;
+     on CPU), from data/indicocr/original (scripts/setup_original.py), PUNARNAVA_INDICOCR_ORIGINAL
+     or the local Hugging Face cache. Most accurate;
      ~200-320 s/page on an i7-10510U. Chosen as default for rare/old books.
   2. "gguf": data/indicocr/ from scripts/setup_indicocr.py. Layout detector with the exact F32
      weights in PyTorch; recognizer Q8_0 in llama-server. No login, ~2.5-3.7x faster, slightly
@@ -50,11 +51,18 @@ def _device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def original_dir() -> Path:
+    """Where scripts/setup_original.py puts the official weights (no Hugging Face login needed)."""
+    return Path(os.environ.get("PUNARNAVA_INDICOCR_ORIGINAL", bundle_dir() / "original"))
+
+
 def _original_snapshot():
-    p = os.environ.get("PUNARNAVA_INDICOCR_ORIGINAL")
-    if p:
-        return p
-    try:
+    d = original_dir()
+    if (d / "indic_ocr.py").is_file() and any((d / "weights" / "ocr").glob("*.safetensors")):
+        return str(d)
+    if os.environ.get("PUNARNAVA_INDICOCR_ORIGINAL"):
+        return str(d)
+    try:                                    # older installs: the Hugging Face cache
         from huggingface_hub import snapshot_download
         return snapshot_download("bodhan-ai/indic-ocr", local_files_only=True)
     except Exception:

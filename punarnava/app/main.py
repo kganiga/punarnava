@@ -93,6 +93,60 @@ def _windows_app_id():
         pass
 
 
+def _windows_icon_when_shown(window):
+    """pywebview on Windows ignores start(icon=...), so the window (and its taskbar button) shows
+    pythonw.exe's icon. Once the window exists, give it Punarnava's icon with WM_SETICON."""
+    if sys.platform != "win32" or not ICON.exists():
+        return
+
+    def apply():
+        try:
+            set_window_icon(_own_windows(), ICON)
+        except Exception as e:
+            print(f"window icon not set: {e}")
+
+    try:
+        window.events.shown += apply
+    except Exception:
+        pass
+
+
+def _own_windows():
+    """Visible top-level windows of this process."""
+    import ctypes
+    from ctypes import wintypes
+    user32, pid, found = ctypes.windll.user32, ctypes.windll.kernel32.GetCurrentProcessId(), []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, 4):  # GW_OWNER
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(each, 0)
+    return found
+
+
+def set_window_icon(hwnds, ico: Path):
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                                  ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    WM_SETICON, IMAGE_ICON, LR_LOADFROMFILE = 0x0080, 1, 0x0010
+    for which, metric in ((0, 49), (1, 11)):   # ICON_SMALL: SM_CXSMICON, ICON_BIG: SM_CXICON
+        size = user32.GetSystemMetrics(metric)
+        h = user32.LoadImageW(None, str(ico), IMAGE_ICON, size, size, LR_LOADFROMFILE)
+        if not h:
+            raise OSError(f"could not load {ico}")
+        for hwnd in hwnds:
+            user32.SendMessageW(hwnd, WM_SETICON, which, h)
+
+
 def main(argv=None):
     _log_when_windowless()
     ap = argparse.ArgumentParser(prog="punarnava.app")
@@ -124,6 +178,7 @@ def main(argv=None):
     api.window = webview.create_window("Punarnava · పునర్నవ", url, width=1320, height=880,
                                        min_size=(1024, 680), background_color="#f5efe3",
                                        text_select=True)   # pywebview blocks selecting/copying text by default
+    _windows_icon_when_shown(api.window)
     webview.start(icon=str(ICON) if ICON.exists() else None)
 
 

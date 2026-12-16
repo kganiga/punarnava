@@ -817,3 +817,16 @@ main.fit { overflow: hidden; }
   .studio-wrap { padding-top: 8px !important; }
   aside { overflow: auto; } aside .books { flex: none; overflow: visible; }
 }
+
+/* Parts of the book (structure dialog) and the repair notice */
+.modal.wide { width: min(860px, 94vw); }
+.structlist { max-height: 56vh; overflow: auto; border: 1px solid var(--line, rgba(0,0,0,.1)); border-radius: 10px; }
+.srow { display: flex; gap: 10px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line, rgba(0,0,0,.06)); }
+.srow .pg { width: 2.2em; text-align: right; flex: none; }
+.srow .role { width: 9em; flex: none; font-size: 12px; opacity: .8; }
+.srow.front .role, .srow.cover .role { color: var(--blue, #2d5a8a); }
+.srow.start { background: var(--accent-soft, rgba(200,120,40,.12)); }
+.srow .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srow button { flex: none; }
+.loopnote { background: linear-gradient(90deg, rgba(160,40,40,.14), transparent 70%); }
+.loopnote .grow b, .loopnote .grow span { display: block; }

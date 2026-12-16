@@ -1,0 +1,110 @@
+"""OCR repetition loops: caught, trimmed, and real repetition left alone."""
+from punarnava import loops
+
+PROSE = ("ఒళ్లు నొప్పులు తగ్గలేదు రవికి. నొప్పుల్ని భరించేంతగా కండరాలు ఇంకా గట్టిపడలేదని అర్థమైంది. "
+         "మంటికొండ మీద మరో రెండు దినాలు విడిది చేశారు. ")
+
+LONG = (PROSE + "రెండవరోజు మధ్యాహ్నం నీళ్ల తావున వంట చేస్తుంటే కొండ కింద నుంచి ఏదో చప్పుడు వినిపించింది. "
+        "అందరూ ఆ వైపే చూస్తున్నారు, ఎవరికీ ఏమీ అర్థం కాలేదు. గురప్ప లేచి కర్ర పట్టుకొని ముందుకు నడిచాడు. "
+        "గొర్రెలు బెదిరి ఒకదానిమీద ఒకటి పడుతూ పరుగెత్తాయి. కుక్క మొరుగుతూ వాటి వెనకే వెళ్లింది. "
+        "కాసేపటికి అంతా సద్దుమణిగింది. రాత్రి చలిమంట దగ్గర కూర్చుని ఆ సంగతే మాట్లాడుకున్నారు. "
+        "తెల్లవారగానే మంద కదిలింది, సెల దాటి పడమటి లోయలోకి దిగింది.")
+
+
+def test_loops_from_a_real_book_are_found_and_cut_after_the_real_text():
+    cases = [
+        (PROSE + "కాళ్ల సందునించి గొర్రెను తప్పించాడు. " + "... " * 2000, "."),
+        (PROSE + "మంచెలు, ఆదరించుట, " + "నాటకమునకు, " * 400, "నాటకమునకు,"),
+        (PROSE + "\"జ్పో... " + "ప్పో... " * 600, "ప్పో..."),
+        (PROSE + "ఫోన్లో. " + "5. " * 600, "5."),
+        ("\" " * 1000, "\""),
+    ]
+    for text, unit in cases:
+        assert loops.is_loop(text)
+        cut = loops.trim(text)
+        assert not loops.is_loop(cut)
+        assert len(cut) < len(PROSE) + 60
+        assert unit.strip(",. ") in cut[-15:]
+    assert loops.trim(cases[1][0]).startswith(PROSE.strip())
+
+
+def test_real_repetition_is_not_a_loop():
+    refrain = "\n".join(["ఏమి సేతురా లింగా ఏమి సేతురా", "గంగ ఉదకము తెచ్చి నీకు లింగపూజలు సేతమంటే"] * 6)
+    texts = [
+        LONG,                                                  # long ordinary prose
+        refrain,                                               # a refrain with lines between
+        "హ హ హ హ హ హ! అని నవ్వాడు. " + PROSE,                    # laughter
+        "అదుగో... ఆ... అదే... " + PROSE,                          # ellipses
+        "విషయసూచిక\nమొదటి భాగం " + "." * 120 + " 5\nరెండవ భాగం " + ". " * 60 + " 17",  # TOC leaders
+        "| పేరు | ఊరు |\n" + "| --- | --- |\n" + "| రవి | నెల్లూరు |\n" * 30,  # a table
+        "రామ రామ రామ రామ రామ " + PROSE,                            # a short chant
+        "",
+    ]
+    for t in texts:
+        assert not loops.is_loop(t), t[:60]
+        assert loops.trim(t) == t
+
+
+def test_page_loops_lists_the_blocks_that_loop():
+    page = {"blocks": [{"order": 0, "text": PROSE}, {"order": 1, "text": PROSE + "శ. " * 500}]}
+    assert loops.page_loops(page) == [1]
+
+
+def test_auto_clean_cuts_the_loop_and_review_shows_the_place(tmp_path):
+    from punarnava import autofix, flagging
+    from punarnava.lexicon import Lexicon
+    raw = [LONG, PROSE + "\n\nకాళ్ల సందునించి గొర్రెను తప్పించాడు. " + "... " * 2000 + "\n\n" + PROSE]
+    pages, log = autofix.autofix_book(raw)
+    text = "\n\n".join(pages[1])
+    assert "... ..." not in text and "తప్పించాడు" in text
+    cuts = [e for e in log.entries if e["action"] == "ocr_loop"]
+    assert len(cuts) == 1 and cuts[0]["page"] == 2 and cuts[0]["removed"] > 7000
+    flags = flagging.flag_book(pages, Lexicon(tmp_path), cut=cuts)
+    loop = [f for f in flags if f.reason == "ocr_loop"]
+    assert len(loop) == 1 and loop[0].page == 2 and loop[0].priority == "high"
+
+
+def test_a_loop_left_in_old_cleaned_text_is_one_flag_not_a_flood(tmp_path):
+    from punarnava import flagging
+    from punarnava.lexicon import Lexicon
+    pages = [[PROSE, PROSE + "మంచెలు, ఆదరించుట, " + "నాటకమునకు, " * 400]]
+    flags = [f for f in flagging.flag_book(pages, Lexicon(tmp_path)) if f.para == 1]
+    assert [f.reason for f in flags] == ["ocr_loop"]
+
+
+class _Req:
+    def __init__(self, n):
+        self.prompt, self.image, self.n = "p", None, n
+
+
+class _Backend:
+    def transcribe(self, requests):
+        return [PROSE if r.n == 0 else PROSE + "శ. " * 500 for r in requests]
+
+
+class _OCR:
+    def __init__(self):
+        self.backend = _Backend()
+
+
+def test_guard_reads_a_looping_block_again_and_keeps_a_clean_second_reading():
+    from punarnava.indicocr import _LoopGuard
+    ocr, asked = _OCR(), []
+
+    def retry(r):
+        asked.append(r.n)
+        return PROSE + "శబ్దం వినిపించింది."
+    with _LoopGuard(ocr, retry):
+        out = ocr.backend.transcribe([_Req(0), _Req(1)])
+    assert asked == [1] and out[1].endswith("వినిపించింది.") and not loops.is_loop(out[1])
+    assert "transcribe" not in ocr.backend.__dict__          # the backend is as it was
+
+
+def test_guard_marks_a_block_that_still_loops():
+    from punarnava.indicocr import _LoopGuard
+    ocr = _OCR()
+    with _LoopGuard(ocr, lambda r: PROSE + "5. " * 300) as g:
+        out = ocr.backend.transcribe([_Req(0), _Req(1)])
+    record = {"blocks": [{"order": i, "text": t} for i, t in enumerate(out)]}
+    g.mark(record)
+    assert "loop" not in record["blocks"][0] and record["blocks"][1]["loop"] == {"retried": True}

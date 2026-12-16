@@ -94,6 +94,7 @@ const REASONS = {
   known_error: ["Fixed before", "#6b4a8a"], weak_spelling: ["Possible misspelling", "#2d5a8a"],
   auto_fixed: ["Fixed automatically (book evidence)", "#2f6f5e"], unknown_rare: ["Not in dictionary", "#9a8f7d"], other_script: ["Read as another script", "#a03a5a"],
   unpaired_quote: ["Quotation mark without its pair", "#6a6f8a"],
+  ocr_loop: ["Reading got stuck repeating: check the scan", "#7a1f1f"],
 };
 const STATUS = { known: "In dictionary", inflected: "Known word + ending", book: "Frequent in this book", unknown: "Not found" };
 const FROM = { pdf: "the PDF's details", filename: "the file name", "title page": "the title page" };
@@ -300,7 +301,9 @@ function steps(b) {
     { k: "finish", t: "Finish & learn", s: st(b.approved, "finish"), d: b.approved ? "lexicon updated" : "teach the lexicon",
       btn: [["Finish", "finish", b.flagged]] },
     { k: "publish", t: "Publish", s: st(b.epub || b.pdf, "publish"), d: b.pdf || b.epub ? "files ready below" : "6×9 PDF · EPUB · DOCX · MD · TXT",
-      btn: [[b.pdf || b.epub ? "Remake" : "Make", "publish", b.cleaned]] },
+      btn: b.final ? [["Make files", "publish", true], ["Reopen for editing", "reopen", true]]
+        : [[b.pdf || b.epub ? "Remake" : "Make", "publish", b.cleaned], ["Parts…", "structure", b.cleaned],
+           ...(b.pdf || b.epub ? [["Publish final copy…", "final", true]] : [])] },
   ];
 }
 const FORMATS = [["pdf", "PDF", "6×9 print"], ["epub", "EPUB", "e-reader"], ["docx", "Word", "editable"], ["md", "Markdown", "plain text with headings"], ["txt", "Text", "plain text"]];
@@ -324,6 +327,18 @@ function nextStep(b) {
   if (!b.approved) return ["5", "Finish the book", "Teaches your lexicon every word you've checked."];
   if (!(b.epub || b.pdf)) return ["6", "Publish", "Make the print-ready 6×9 PDF, EPUB, Word, Markdown and text, with an old-words glossary."];
   return [ic("check"), "This book is done", "Open the PDF or EPUB, or add the next book."];
+}
+
+function loopNote(b) {
+  // pages whose OCR got stuck repeating itself ("... ... ..."): read only those again
+  const l = b.loops || {}, bad = l.pages || [], tried = l.retried || [];
+  if (!bad.length && !tried.length) return "";
+  const list = a => a.slice(0, 12).join(", ") + (a.length > 12 ? "…" : "");
+  return `<div class="next loopnote"><div class="ic-round">${ic("undo")}</div><div class="grow">
+    ${bad.length ? `<b>${bad.length} page${bad.length > 1 ? "s" : ""} got stuck repeating the same thing (page ${list(bad)})</b>
+    <span class="small muted">Repair reads only these pages again, with a guard against repeating. Every other page and your review work stay as they are.</span>` : ""}
+    ${tried.length ? `<span class="small muted">Still repeating after a second reading: page ${list(tried)}. The repeats are left out of the book and Review shows each place to check against the scan.</span>` : ""}
+    </div>${bad.length ? `<button class="primary" data-act="repair" ${isRunning() ? "disabled" : ""}>Repair ${bad.length} page${bad.length > 1 ? "s" : ""}</button>` : ""}</div>`;
 }
 
 function renderOverview() {
@@ -350,6 +365,7 @@ function renderOverview() {
           <div class="nb">${x.btn.map(([l, k, ok], j) => `<button ${x.s === "ready" && j === 0 && ok ? 'class="primary"' : ""} data-act="${k}" ${!ok || (isRunning() && !k.startsWith("open")) ? "disabled" : ""}>${l}</button>`).join("")}</div>
         </div>`).join("")}
       </div>
+      ${loopNote(b)}
       ${finished ? "" : `<div class="next"><div class="ic-round">${icn}</div><div class="grow"><b>${esc(title)}</b><span class="small muted">${esc(sub)}</span></div></div>
       ${filesRow(b)}`}
       <div id="jobbar" class="jobbar"></div>
@@ -428,7 +444,19 @@ async function act2(k) {
   if (k === "report") return api("quality_report", state.book.id, true).catch(e => toast(e.message));
   if (k === "review") return openReview();
   if (k === "reread-all") return rereadPages("all");
+  if (k === "repair") {
+    try { await api("repair", state.book.id); state.tab = "live"; state.job = await api("job_status"); renderBook(); poll(); }
+    catch (e) { toast(e.message); }
+    return;
+  }
   if (k === "review-skip") return skipReviewDialog();
+  if (k === "structure") return structureDialog();
+  if (k === "final") return finalDialog();
+  if (k === "reopen") {
+    if (!confirm("Unpack the work data and make the page scans again from the PDF, so Review and Read & compare work again?")) return;
+    try { await api("start_job", state.book.id, "reopen", {}); state.job = await api("job_status"); renderBook(); poll(); } catch (e) { toast(e.message); }
+    return;
+  }
   if (k === "ocr-pick") return pagesDialog("read");
   const opts = {}; let kind = k;
   if (k === "ocr-test") { kind = "ocr"; opts.pages = "1-5"; }
@@ -1485,6 +1513,59 @@ async function togglePicture(n) {
 }
 
 /* ---------- skip review ---------- */
+const ROLE_NAMES = { cover: "Cover", front: "Front matter", body: "Story", back: "End matter" };
+async function structureDialog() {
+  // Where the cover, front matter (ముందుమాట, అంకితం...), the story and its chapters begin.
+  // Shown as a guess; each click is saved at once and used the next time the book is made.
+  const b = state.book;
+  const bg = document.createElement("div"); bg.className = "modal-bg";
+  document.body.appendChild(bg);
+  const close = () => bg.remove();
+  bg.onkeydown = e => { if (e.key === "Escape") close(); };
+  const draw = r => {
+    const st = r.structure, guess = !st.confirmed && !st.sure.body_start;
+    bg.innerHTML = `<div class="modal wide"><h3>Parts of the book</h3>
+      <p class="small">${st.confirmed ? "Your choices." : guess ? "A guess: no heading shows where the story starts. Check the first pages." :
+        "Found from the headings. Check it once."} Front matter gets roman page numbers, the story starts at page 1 after the contents, and each chapter starts a new page.</p>
+      <div class="structlist">${r.rows.map(x => `<div class="srow ${x.role}${x.start ? " start" : ""}">
+        <b class="pg">${x.page}</b><span class="role">${x.start ? "Story starts" : ROLE_NAMES[x.role]}${x.chapter && !x.start ? " · chapter" : ""}</span>
+        <span class="grow small">${x.headings.length ? `<b>${esc(x.headings[0])}</b> · ` : ""}${esc(x.first)}</span>
+        ${x.role !== "cover" ? `<button class="ghost small" data-start="${x.page}" ${x.start ? "disabled" : ""}>Story starts here</button>
+        <button class="ghost small" data-ch="${x.page}" data-on="${x.chapter ? 0 : 1}">${x.chapter ? "Not a chapter" : "Chapter here"}</button>` : ""}
+      </div>`).join("")}</div>
+      <p class="tiny muted">${st.chapters.length} chapter${st.chapters.length === 1 ? "" : "s"}: ${st.chapters.slice(0, 8).map(c => esc(c.title || "page " + c.page)).join(" · ")}${st.chapters.length > 8 ? " …" : ""}</p>
+      <div class="actions"><span class="grow"></span><button class="primary" id="stOk">Done</button></div></div>`;
+    $("#stOk", bg).onclick = async () => { if (!st.confirmed) await api("set_structure", b.id, { confirmed: true }); close(); };
+    $$("[data-start]", bg).forEach(el => el.onclick = async () => draw(await api("set_structure", b.id, { body_start: +el.dataset.start })));
+    $$("[data-ch]", bg).forEach(el => el.onclick = async () => draw(await api("set_structure", b.id, { chapter: +el.dataset.ch, on: el.dataset.on === "1" })));
+  };
+  try { draw(await api("structure", b.id)); } catch (e) { close(); toast(e.message); }
+}
+
+async function finalDialog() {
+  // Publish final copy: keep the original PDF, the DocBook master (book.xml), pictures and the
+  // zipped work data; remove what can be made again. Shows exactly what goes, with sizes.
+  const b = state.book;
+  let P;
+  try { P = await api("final_plan", b.id); } catch (e) { return toast(e.message); }
+  const mb = x => (x / 1048576 >= 1 ? (x / 1048576).toFixed(0) + " MB" : Math.max(1, Math.round(x / 1024)) + " KB");
+  const gone = Object.values(P.remove).reduce((a, x) => a + x, 0);
+  const bg = document.createElement("div"); bg.className = "modal-bg";
+  bg.innerHTML = `<div class="modal"><h3>Publish final copy</h3>
+    <p class="small">Keeps the original PDF, <b>book.xml</b> (the master copy every format is made from), the pictures, and the OCR and review data zipped (about 5 MB), so a mistake found later can still be fixed without reading the book again.</p>
+    <p class="small"><b>Removes</b> (${mb(gone)}): ${Object.entries(P.remove).map(([k, v]) => `${esc(k)} ${mb(v)}`).join(", ")}.</p>
+    <p class="tiny muted">Page scans come back from the PDF if you reopen the book. PDF, EPUB and Word are made again from book.xml with "Make files". Files you added yourself are not touched.</p>
+    <div class="actions"><span class="grow"></span><button id="fnNo">Cancel</button><button class="primary" id="fnGo">Publish final copy</button></div></div>`;
+  document.body.appendChild(bg);
+  const close = () => bg.remove();
+  bg.onkeydown = e => { if (e.key === "Escape") close(); };
+  $("#fnNo", bg).onclick = close;
+  $("#fnGo", bg).onclick = async () => {
+    close();
+    try { await api("start_job", b.id, "final", {}); state.job = await api("job_status"); renderBook(); poll(); } catch (e) { toast(e.message); }
+  };
+}
+
 async function skipReviewDialog(page) {
   const b = state.book;
   const low = b.flags_open - b.high_open;

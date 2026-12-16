@@ -64,13 +64,31 @@ def _open(url: str, token: str = "", start: int = 0, timeout: int = 600):
     return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout)
 
 
+# SHA-256 of the large files at REV, from an authorized download of the official repo. Without a
+# token the public listing of this gated repo masks them ("****..."), and for tokenizer.json even
+# the authorized listing gives a hash that is not the file's. Sizes still come from the listing.
+PINNED_SHA256 = {
+    "weights/layout/model.safetensors": "051fa9741b713f164eef74ef25b88defa87670ab64995cfe431d413685bf0a3f",
+    "weights/ocr/model-00001-of-00001.safetensors": "40f6a5ce321d65ce18db429c9e8c8b2d2d22d4ec7d71737d150cc0a6edf9ae5f",
+    "weights/ocr/tokenizer.json": "aa502d4d33e68344b0702e5dfd90466bc1e152d36ed906bad34c48dfd3e06d41",
+}
+
+
 def official_files(token: str = "") -> dict:
     """{path: (size, git_sha1, sha256 or None)} for the files we need, from the official listing."""
     url = f"https://huggingface.co/api/models/{REPO}/tree/{REV}?recursive=true"
     with _open(url, token, timeout=60) as r:
         tree = json.load(r)
-    return {x["path"]: (x["size"], x["oid"], (x.get("lfs") or {}).get("oid"))
-            for x in tree if x["type"] == "file" and wanted(x["path"])}
+    out = {}
+    for x in tree:
+        if x["type"] == "file" and wanted(x["path"]):
+            s256 = (x.get("lfs") or {}).get("oid")
+            if s256 is not None:
+                s256 = PINNED_SHA256.get(x["path"], s256)
+                if not (len(s256) == 64 and all(c in "0123456789abcdef" for c in s256)):
+                    raise SystemExit(f"  {x['path']}: no published hash to check it against. Update Punarnava.")
+            out[x["path"]] = (x["size"], x["oid"], s256)
+    return out
 
 
 def git_blob_sha1(path: Path) -> str:

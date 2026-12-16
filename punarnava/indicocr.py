@@ -25,6 +25,8 @@ import urllib.request
 from io import BytesIO
 from pathlib import Path
 
+from . import loops
+
 APP_DIR = Path(__file__).resolve().parent.parent
 RECOGNIZER = "IndicBlockOCR-Q8_0.gguf"
 MMPROJ = "mmproj-IndicBlockOCR-Q8_0.gguf"
@@ -92,15 +94,77 @@ def load(backend: str = ""):
     return GGUFParser(bundle_dir())
 
 
-def _detect_and_read(layout, ocr, image_path: str) -> dict:
-    """IndicOCR's two stages, then lines read twice by overlapping paragraph boxes removed."""
+# A second reading for a block that came back as a repetition loop (punarnava/loops.py): the
+# 8-bit recognizer with llama.cpp's DRY sampler, which penalises a sequence that starts to repeat
+# itself but leaves ordinary text alone (unlike a plain repetition penalty, which would push the
+# model off the vowel signs and words Telugu naturally reuses). Still greedy otherwise.
+RETRY_PARAMS = {"dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 4, "dry_penalty_last_n": -1}
+
+
+def _detect_and_read(layout, ocr, image_path: str, retry=None) -> dict:
+    """IndicOCR's two stages, then lines read twice by overlapping paragraph boxes removed.
+    retry (optional request -> text) reads a block again when it came back as a loop."""
     from .overlap import clean
     found = layout.detect(image_path)
-    with _Preview(ocr, found, image_path):
+    with _LoopGuard(ocr, retry) as guard, _Preview(ocr, found, image_path):
         page = ocr.run(image_path, found)
     record = {**page.as_record(), "markdown": page.markdown}
     clean(record["blocks"])
+    guard.mark(record)
     return record
+
+
+class _LoopGuard:
+    """Checks every block the recognizer returns for a repetition loop ("... ... ..." or one word
+    to the length limit) and has it read again with retry. The second reading is kept only if it
+    does not loop. A block that still loops keeps its text (raw OCR stays raw) and is marked
+    "loop": auto-clean cuts the garbage off and Review shows the place; the app lists such pages
+    so they can be read again."""
+
+    def __init__(self, ocr, retry):
+        self.ocr, self.retry, self.log = ocr, retry, []
+        self._had = None
+
+    def __enter__(self):
+        backend = self.ocr.backend
+        self._had = backend.__dict__.get("transcribe")       # an instance override (8-bit drafts)
+        inner = backend.transcribe
+
+        def transcribe(requests):
+            out = list(inner(requests))
+            for i, t in enumerate(out):
+                if loops.is_loop(t):
+                    entry = {"first": len(t), "retried": False}
+                    if self.retry:
+                        try:
+                            again = self.retry(requests[i])
+                            entry["retried"] = True
+                            if again and not loops.is_loop(again):
+                                out[i] = again
+                                entry["fixed"] = True
+                        except Exception as e:     # a failed retry must never stop the page
+                            entry["error"] = f"{type(e).__name__}: {e}"
+                    self.log.append((out[i], entry))
+            return out
+        backend.transcribe = transcribe
+        return self
+
+    def __exit__(self, *exc):
+        backend = self.ocr.backend
+        if self._had is not None:
+            backend.transcribe = self._had
+        else:
+            backend.__dict__.pop("transcribe", None)
+        return False
+
+    def mark(self, record: dict) -> None:
+        """Note on the page what happened: blocks read again, and blocks that still loop."""
+        if self.log:
+            record["loop_retries"] = [e for _, e in self.log]
+        retried = any(e.get("retried") for _, e in self.log)
+        for blk in record.get("blocks", []):
+            if loops.is_loop(blk.get("text") or ""):
+                blk["loop"] = {"retried": retried}
 
 
 class _Preview:
@@ -220,6 +284,7 @@ class _OriginalParser:
         # identical on 79 of 79 blocks (6 test pages), 10-17% faster. PUNARNAVA_OCR_SPECULATE=0
         # turns it off; it is off anyway when the 8-bit bundle is not installed.
         self._server = None
+        self._complete = None
         self.stats = {"proposed": 0, "accepted": 0, "blocks": 0, "draft_s": 0.0, "check_s": 0.0}
         if os.environ.get("PUNARNAVA_OCR_SPECULATE", "1") != "0" and is_installed():
             self._speculate()
@@ -228,7 +293,7 @@ class _OriginalParser:
         d = bundle_dir()
         threads = int(os.environ.get("PUNARNAVA_THREADS", 0)) or max(1, (os.cpu_count() or 2) // 2)
         self._server = _LlamaServer(d, threads)
-        complete = _server_complete(self._server)
+        complete = self._complete = _server_complete(self._server)
         rec = self._p.recognizer.backend
         from . import speculate
         stats = self.stats
@@ -261,9 +326,22 @@ class _OriginalParser:
                 inputs = rec.processor(text=[rec._prompt(r.prompt)], images=[r.image], padding=True,
                                        return_tensors="pt").to(rec.model.device)
                 n = inputs["input_ids"].shape[-1]
-                seq, st = speculate.generate_with_draft(rec.model, inputs, ids, rec.config.max_tokens,
+                # The original never needs much more than the 8-bit reading of the same block. When
+                # it gets stuck repeating itself (seen on 6 of 317 pages of one book) this stops it
+                # at 1.5x the draft instead of running at fp32 to the 2048-token limit (~20 min);
+                # the loop guard then has the block read again.
+                cap = rec.config.max_tokens
+                if not loops.is_loop(draft):
+                    cap = min(cap, int(len(ids) * 1.5) + 64)
+                seq, st = speculate.generate_with_draft(rec.model, inputs, ids, cap,
                                                         rec.eos_token_id, rec.pad_token_id, chunk=chunk)
-                out.append(rec.processor.batch_decode(seq[:, n:], skip_special_tokens=True)[0].strip())
+                gen = seq[:, n:]
+                text = rec.processor.batch_decode(gen, skip_special_tokens=True)[0].strip()
+                if cap < rec.config.max_tokens and gen.shape[-1] >= cap and int(gen[0, -1]) != rec.eos_token_id:
+                    # stopped by the cap, i.e. stuck: keep the 8-bit reading, which ended normally
+                    text = draft
+                    stats["capped"] = stats.get("capped", 0) + 1
+                out.append(text)
                 stats["proposed"] += st["proposed"]
                 stats["accepted"] += st["accepted"]
                 stats["blocks"] += 1
@@ -272,9 +350,30 @@ class _OriginalParser:
             return out
         rec.transcribe = transcribe
 
+    def _retry(self, r):
+        """A looping block read again: by the 8-bit model with the DRY sampler (fast, and the same
+        model that drafts every block anyway), or, without the 8-bit bundle, by the original with
+        a ban on repeating any 12-token sequence."""
+        rec = self._p.recognizer.backend
+        if is_installed():
+            if not self._server:
+                threads = int(os.environ.get("PUNARNAVA_THREADS", 0)) or max(1, (os.cpu_count() or 2) // 2)
+                self._server = _LlamaServer(bundle_dir(), threads)
+            if not self._complete:
+                self._complete = _server_complete(self._server)
+            return self._complete(r.prompt, r.image, rec.config.max_tokens, extra=RETRY_PARAMS)
+        inputs = rec.processor(text=[rec._prompt(r.prompt)], images=[r.image], padding=True,
+                               return_tensors="pt").to(rec.model.device)
+        n = inputs["input_ids"].shape[-1]
+        with rec._torch.inference_mode():
+            out = rec.model.generate(**inputs, max_new_tokens=rec.config.max_tokens, do_sample=False,
+                                     no_repeat_ngram_size=12, eos_token_id=rec.eos_token_id,
+                                     pad_token_id=rec.pad_token_id)
+        return rec.processor.batch_decode(out[:, n:], skip_special_tokens=True)[0].strip()
+
     def parse(self, image_path: str) -> dict:
         _fix_decoder(self._p.recognizer.backend.processor.tokenizer)
-        page = _detect_and_read(self._p.layout, self._p.recognizer, image_path)
+        page = _detect_and_read(self._p.layout, self._p.recognizer, image_path, self._retry)
         # With current transformers, decoding this tokenizer leaves SentencePiece's word marker
         # (U+2581) in place of spaces. Telugu text never contains it, so map it back.
         for b in page.get("blocks", []):
@@ -296,7 +395,7 @@ def _server_complete(server):
     with urllib.request.urlopen(server.url + "/props", timeout=60) as r:
         marker = json.load(r)["media_marker"]
 
-    def complete(text, image, max_tokens, tokens=False):
+    def complete(text, image, max_tokens, tokens=False, extra=None):
         prompt = processor.apply_chat_template(
             [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": text}]}],
             add_generation_prompt=True, tokenize=False)
@@ -308,7 +407,7 @@ def _server_complete(server):
         data = {"prompt": {"prompt_string": prompt.replace(tag, marker, 1),
                            "multimodal_data": [base64.b64encode(buf.getvalue()).decode("ascii")]},
                 "temperature": 0, "repeat_penalty": 1, "n_predict": max_tokens, "cache_prompt": False,
-                "return_tokens": bool(tokens)}
+                "return_tokens": bool(tokens), **(extra or {})}
         req = urllib.request.Request(server.url + "/completion", json.dumps(data).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=900) as r:
@@ -403,7 +502,7 @@ class GGUFParser:
         rec_cfg = RecognizerConfig(table_format=TableFormat("markdown"))
 
         class ServerRecognizer:
-            def _complete(self, item):
+            def _complete(self, item, extra=None):
                 prompt = processor.apply_chat_template(
                     [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": item.prompt}]}],
                     add_generation_prompt=True, tokenize=False)
@@ -415,7 +514,7 @@ class GGUFParser:
                 data = {"prompt": {"prompt_string": prompt.replace(tag, marker, 1),
                                    "multimodal_data": [base64.b64encode(buf.getvalue()).decode("ascii")]},
                         "temperature": 0, "repeat_penalty": 1, "n_predict": rec_cfg.max_tokens,
-                        "cache_prompt": False}
+                        "cache_prompt": False, **(extra or {})}
                 req = urllib.request.Request(server.url + "/completion", json.dumps(data).encode(),
                                              headers={"Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=900) as r:
@@ -428,12 +527,14 @@ class GGUFParser:
                 pass
 
         self._server = server
+        rec = ServerRecognizer()
+        self._retry = lambda item: rec._complete(item, RETRY_PARAMS)
         self._layout = IndicDocLayout(backend=GGUFLayout(d / LAYOUT))
-        self._ocr = IndicBlockOCR(backend=ServerRecognizer(), config=rec_cfg,
+        self._ocr = IndicBlockOCR(backend=rec, config=rec_cfg,
                                   dedup=DedupConfig(), crop=CropConfig())
 
     def parse(self, image_path: str) -> dict:
-        return _detect_and_read(self._layout, self._ocr, image_path)
+        return _detect_and_read(self._layout, self._ocr, image_path, self._retry)
 
     def close(self):
         self._server.close()

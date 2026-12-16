@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 import regex
 
-from . import booklex, footnotes, telugu
+from . import booklex, footnotes, loops, telugu
 from .figures import is_figure_line
 
 EDGE_LINES = 2           # how many lines at top/bottom of a page count as header/footer zone
@@ -202,6 +202,23 @@ def _join(lines: list[str], words: "Words | None" = None, fixes: list | None = N
     return out
 
 
+def cut_loops(page: str, n: int, log: FixLog) -> str:
+    """OCR repetition loops ("... ... ..." or one word to the length limit) cut off after the
+    real text, each logged as "ocr_loop" with the words just before the cut, where Review then
+    asks for a look at the scan: the text after the loop was never read."""
+    if not loops.is_loop(page):
+        return page
+    out = []
+    for chunk in page.split("\n\n"):
+        if loops.is_loop(chunk):
+            kept = loops.trim(chunk)
+            log.entries.append({"page": n, "action": "ocr_loop", "text": kept[-40:],
+                                "removed": len(chunk) - len(kept)})
+            chunk = kept
+        out.append(chunk)
+    return "\n\n".join(out)
+
+
 def autofix_book(raw_pages: list[str], known=None, seen=None, common=None, book_fix: bool = True,
                  corrections=None, strong=None) -> tuple[list[list[str]], FixLog]:
     """raw_pages: OCR markdown per page. Returns paragraphs per page + log.
@@ -215,6 +232,7 @@ def autofix_book(raw_pages: list[str], known=None, seen=None, common=None, book_
     such fix is logged as "book_fix" with its evidence. Needs known.
     corrections: optional wrong -> right (your past fixes), which confirm letter confusions."""
     log = FixLog()
+    raw_pages = [cut_loops(p, n, log) for n, p in enumerate(raw_pages, 1)]
     split = [telugu.normalize(p).split("\n") for p in raw_pages]
     headers = find_running_headers([[_strip_markdown_heading(l) for l in p] for p in split])
     book = booklex.BookWords.from_raw(["\n".join(p) for p in split]) if (book_fix and known) else None

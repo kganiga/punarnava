@@ -10,3 +10,4 @@ pywebview
 pypandoc_binary
 fonttools
 uharfbuzz
+lxml          # book.xml (DocBook master) is checked against the DocBook schema

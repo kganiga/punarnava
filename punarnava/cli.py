@@ -63,7 +63,8 @@ def cmd_flag(book: Path):
     lex = Lexicon()
     log = json.loads((book / "autofix_log.json").read_text(encoding="utf-8")) \
         if (book / "autofix_log.json").exists() else []
-    flags = flagging.flag_book(pages, lex, fixed=[e for e in log if e.get("action") == "book_fix"])
+    flags = flagging.flag_book(pages, lex, fixed=[e for e in log if e.get("action") == "book_fix"],
+                               cut=[e for e in log if e.get("action") == "ocr_loop"])
     s = flagging.summary(flags, pages)
     (book / "flags.json").write_text(json.dumps(
         {"summary": s, "flags": flagging.to_json(flags)}, ensure_ascii=False, indent=2),
@@ -95,7 +96,11 @@ def cmd_approve(book: Path):
 
 
 def cmd_publish(book: Path, title: str, author: str, page_size: str, glossary: bool = True):
-    r = publish.publish_all(book, load_clean(book), title, author, page_size=page_size,
+    from . import structure
+    pages = load_clean(book)
+    meta = json.loads((book / "book.json").read_text(encoding="utf-8")) if (book / "book.json").exists() else {}
+    pages = structure.mark(pages, structure.resolve(pages, meta.get("structure")))
+    r = publish.publish_all(book, pages, title, author, page_size=page_size,
                             glossary=glossary, progress=lambda i, n, m: print(m))
     for k in ("pdf", "epub", "docx", "md", "txt"):
         if k in r:

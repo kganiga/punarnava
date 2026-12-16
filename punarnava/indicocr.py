@@ -94,19 +94,37 @@ def load(backend: str = ""):
     return GGUFParser(bundle_dir())
 
 
-# A second reading for a block that came back as a repetition loop (punarnava/loops.py): the
-# 8-bit recognizer with llama.cpp's DRY sampler, which penalises a sequence that starts to repeat
-# itself but leaves ordinary text alone (unlike a plain repetition penalty, which would push the
-# model off the vowel signs and words Telugu naturally reuses). Still greedy otherwise.
-RETRY_PARAMS = {"dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 4, "dry_penalty_last_n": -1}
+# A second reading for a block that came back as a repetition loop (punarnava/loops.py).
+# What makes the model loop (all 7 cases in one book, curved low-resolution scans): the layout box
+# also holds slivers of the lines above and below, which it cannot read. Cropping the block 15%
+# tighter at top and bottom gave the clean, correct line in 6 of 7 (8-bit test); the full box with
+# any sampler setting either looped again or made words up from the slivers. The 8-bit model also
+# gets llama.cpp's DRY sampler, which penalises a sequence that starts to repeat itself but leaves
+# ordinary text alone (a plain repetition penalty would push it off the vowel signs Telugu reuses).
+RETRY_PARAMS = {"dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 4, "dry_penalty_last_n": 4096}
+RETRY_SHRINK = 0.15
 
 
-def _detect_and_read(layout, ocr, image_path: str, retry=None) -> dict:
+def _tighter(image, f: float = RETRY_SHRINK):
+    """The block's crop without the top and bottom f of its height (slivers of other lines)."""
+    w, h = image.size
+    cut = int(h * f)
+    return image.crop((0, cut, w, h - cut)) if h - 2 * cut >= 24 else image
+
+
+def _again(r):
+    """The same request with the tighter crop."""
+    from types import SimpleNamespace
+    return SimpleNamespace(prompt=r.prompt, image=_tighter(r.image))
+
+
+def _detect_and_read(layout, ocr, image_path: str, retry=None, stuck=None) -> dict:
     """IndicOCR's two stages, then lines read twice by overlapping paragraph boxes removed.
-    retry (optional request -> text) reads a block again when it came back as a loop."""
+    retry (optional request -> text) reads a block again when it came back as a loop; stuck
+    (optional set) holds readings the backend knows got stuck (stopped by a length cap)."""
     from .overlap import clean
     found = layout.detect(image_path)
-    with _LoopGuard(ocr, retry) as guard, _Preview(ocr, found, image_path):
+    with _LoopGuard(ocr, retry, stuck) as guard, _Preview(ocr, found, image_path):
         page = ocr.run(image_path, found)
     record = {**page.as_record(), "markdown": page.markdown}
     clean(record["blocks"])
@@ -121,9 +139,13 @@ class _LoopGuard:
     "loop": auto-clean cuts the garbage off and Review shows the place; the app lists such pages
     so they can be read again."""
 
-    def __init__(self, ocr, retry):
+    def __init__(self, ocr, retry, stuck=None):
         self.ocr, self.retry, self.log = ocr, retry, []
+        self.stuck = stuck if stuck is not None else set()
         self._had = None
+
+    def bad(self, text: str) -> bool:
+        return text in self.stuck or loops.is_loop(text)
 
     def __enter__(self):
         backend = self.ocr.backend
@@ -133,13 +155,13 @@ class _LoopGuard:
         def transcribe(requests):
             out = list(inner(requests))
             for i, t in enumerate(out):
-                if loops.is_loop(t):
+                if self.bad(t):
                     entry = {"first": len(t), "retried": False}
                     if self.retry:
                         try:
                             again = self.retry(requests[i])
                             entry["retried"] = True
-                            if again and not loops.is_loop(again):
+                            if again and not self.bad(again):
                                 out[i] = again
                                 entry["fixed"] = True
                         except Exception as e:     # a failed retry must never stop the page
@@ -163,7 +185,8 @@ class _LoopGuard:
             record["loop_retries"] = [e for _, e in self.log]
         retried = any(e.get("retried") for _, e in self.log)
         for blk in record.get("blocks", []):
-            if loops.is_loop(blk.get("text") or ""):
+            t = blk.get("text") or ""
+            if loops.is_loop(t) or t in self.stuck:
                 blk["loop"] = {"retried": retried}
 
 
@@ -285,6 +308,8 @@ class _OriginalParser:
         # turns it off; it is off anyway when the 8-bit bundle is not installed.
         self._server = None
         self._complete = None
+        self._spec = None
+        self._stuck = set()
         self.stats = {"proposed": 0, "accepted": 0, "blocks": 0, "draft_s": 0.0, "check_s": 0.0}
         if os.environ.get("PUNARNAVA_OCR_SPECULATE", "1") != "0" and is_installed():
             self._speculate()
@@ -338,8 +363,9 @@ class _OriginalParser:
                 gen = seq[:, n:]
                 text = rec.processor.batch_decode(gen, skip_special_tokens=True)[0].strip()
                 if cap < rec.config.max_tokens and gen.shape[-1] >= cap and int(gen[0, -1]) != rec.eos_token_id:
-                    # stopped by the cap, i.e. stuck: keep the 8-bit reading, which ended normally
-                    text = draft
+                    # stopped by the cap, i.e. stuck: the loop guard reads it again (tighter crop).
+                    # Not the 8-bit draft: on these blocks it makes words up from line slivers.
+                    self._stuck.add(text)
                     stats["capped"] = stats.get("capped", 0) + 1
                 out.append(text)
                 stats["proposed"] += st["proposed"]
@@ -349,12 +375,16 @@ class _OriginalParser:
                 stats["check_s"] += time.time() - t1
             return out
         rec.transcribe = transcribe
+        self._spec = transcribe
 
     def _retry(self, r):
-        """A looping block read again: by the 8-bit model with the DRY sampler (fast, and the same
-        model that drafts every block anyway), or, without the 8-bit bundle, by the original with
-        a ban on repeating any 12-token sequence."""
+        """A looping block read again from a tighter crop: by the original checking an 8-bit draft
+        (as every block is read), else the 8-bit model with the DRY sampler, else the original
+        alone with a ban on repeating any 12-token sequence."""
         rec = self._p.recognizer.backend
+        r = _again(r)
+        if self._spec:
+            return self._spec([r])[0]
         if is_installed():
             if not self._server:
                 threads = int(os.environ.get("PUNARNAVA_THREADS", 0)) or max(1, (os.cpu_count() or 2) // 2)
@@ -373,7 +403,8 @@ class _OriginalParser:
 
     def parse(self, image_path: str) -> dict:
         _fix_decoder(self._p.recognizer.backend.processor.tokenizer)
-        page = _detect_and_read(self._p.layout, self._p.recognizer, image_path, self._retry)
+        self._stuck.clear()
+        page = _detect_and_read(self._p.layout, self._p.recognizer, image_path, self._retry, self._stuck)
         # With current transformers, decoding this tokenizer leaves SentencePiece's word marker
         # (U+2581) in place of spaces. Telugu text never contains it, so map it back.
         for b in page.get("blocks", []):
@@ -528,7 +559,7 @@ class GGUFParser:
 
         self._server = server
         rec = ServerRecognizer()
-        self._retry = lambda item: rec._complete(item, RETRY_PARAMS)
+        self._retry = lambda item: rec._complete(_again(item), RETRY_PARAMS)
         self._layout = IndicDocLayout(backend=GGUFLayout(d / LAYOUT))
         self._ocr = IndicBlockOCR(backend=rec, config=rec_cfg,
                                   dedup=DedupConfig(), crop=CropConfig())

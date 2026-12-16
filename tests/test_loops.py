@@ -108,3 +108,22 @@ def test_guard_marks_a_block_that_still_loops():
     record = {"blocks": [{"order": i, "text": t} for i, t in enumerate(out)]}
     g.mark(record)
     assert "loop" not in record["blocks"][0] and record["blocks"][1]["loop"] == {"retried": True}
+
+
+def test_second_reading_uses_a_tighter_crop_without_the_slivers_of_other_lines():
+    from PIL import Image
+    from punarnava.indicocr import _again, _tighter
+    img = Image.new("RGB", (400, 100))
+    assert _tighter(img).size == (400, 70)
+    assert _tighter(Image.new("RGB", (400, 30))).size == (400, 30)      # too thin to cut
+    req = _Req(1)
+    req.image = img
+    assert _again(req).image.size == (400, 70) and _again(req).prompt == "p"
+
+
+def test_guard_retries_a_reading_the_backend_knows_got_stuck():
+    from punarnava.indicocr import _LoopGuard
+    ocr, stuck = _OCR(), {PROSE}
+    with _LoopGuard(ocr, lambda r: PROSE + "చదివాడు.", stuck) as g:
+        out = ocr.backend.transcribe([_Req(0)])
+    assert out == [PROSE + "చదివాడు."] and g.log[0][1]["fixed"]

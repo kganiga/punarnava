@@ -26,7 +26,7 @@ ROW_INK = 0.03          # a row of a strip with more ink than this is part of a 
 WHOLE = 0.45            # a band at least this share of a line's height is a line
 PART = 0.25             # an edge band at least this tall is a part line
 LOOK = 3                # neighbour lines to compare an edge line with
-SURE = 0.6              # an edge line this much copied from a neighbour's line is made up
+SURE = 0.5              # an edge line this much copied from a neighbour's line is made up
 OVERLAP = 0.25          # the neighbour's box must reach this share of a line's height into ours
 
 
@@ -152,7 +152,7 @@ def check(blocks: list[dict], ink: np.ndarray) -> list[dict]:
         mine.sort(key=lambda c: -c["score"])
         take = mine[:v["extra"]]
         if take and take[-1]["score"] < SURE:
-            take = mine                      # not sure which edge: show Review every candidate
+            take = [c for c in take if c["score"] >= SURE] or take[:1]   # doubtful: the likeliest only
         for c in take:
             out.append({"block": i, "side": c["side"], "line": c["line"], "sure": c["score"] >= SURE})
     return out

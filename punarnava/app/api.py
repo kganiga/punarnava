@@ -1299,21 +1299,25 @@ def _edge_entries(d: Path) -> list:
     return list(_EDGE_CACHE["entries"])
 
 
-def _cut_from_clean(paras: list[str], line: str):
+def _cut_from_clean(paras: list[str], line: str, anchor: str = "", side: str = "last"):
     """(para, start, end) of line in the cleaned paragraphs, spaces ignored, with the space or
     line break that joined it to the rest; None if it is not there exactly once or is the whole
-    paragraph."""
+    paragraph. anchor: the text the line stood next to in its block (before it for side "last",
+    after it for "first"), so a line that copies its neighbour is told apart from the original."""
     want = "".join(line.split())
+    near = "".join((anchor or "").split())
     if len(want) < 2:
         return None
     hits = []
     for pi, para in enumerate(paras):
         where = [i for i, c in enumerate(para) if not c.isspace()]
         flat = "".join(para[i] for i in where)
-        k = flat.find(want)
+        both = near + want if side == "last" else want + near
+        k = flat.find(both)
         while k >= 0:
-            hits.append((pi, where[k], where[k + len(want) - 1] + 1))
-            k = flat.find(want, k + 1)
+            a = k + len(near) if side == "last" else k
+            hits.append((pi, where[a], where[a + len(want) - 1] + 1))
+            k = flat.find(both, k + 1)
     if len(hits) != 1:
         return None
     pi, s, e = hits[0]
@@ -1357,7 +1361,7 @@ def _fix_edge_lines(api, d: Path, pages=None) -> dict:
         for x in found:
             if not x["sure"]:
                 continue
-            spot = _cut_from_clean(paras, x["line"]) if paras is not None else None
+            spot = _cut_from_clean(paras, x["line"], x.get("anchor", ""), x["side"]) if paras is not None else None
             if paras is not None and spot is None:
                 # not in the cleaned text as read (edited since, or joined): keep it, ask instead
                 b = page["blocks"][x["block"]]

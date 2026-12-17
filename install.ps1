@@ -7,10 +7,13 @@
 #   -SkipProofread  don't download the optional Gemma 4 proofreader (~4.3 GB)
 #   -SkipShortcut   don't create the Desktop / Start menu shortcuts
 #   -ModelsFrom D:\copy   take the original IndicOCR weights from a folder instead of downloading
+#   -SkipTests      don't run the test suite (the shared setup .exe passes this)
+#   -NoToken        never ask for a Hugging Face token: use the 8-bit model (the shared setup .exe passes this)
 # Original IndicOCR weights: the installer asks for a Hugging Face read token if it needs one (or
 # reads hf_token.txt next to install.bat), or takes a copy of the model folder from .\indic-ocr-original\
 # or -ModelsFrom (see SETUP.md). Without either, the 8-bit model is used.
-param([switch]$SkipOCR, [switch]$SkipLatex, [switch]$SkipProofread, [switch]$SkipShortcut, [string]$ModelsFrom = '')
+param([switch]$SkipOCR, [switch]$SkipLatex, [switch]$SkipProofread, [switch]$SkipShortcut, [string]$ModelsFrom = '',
+      [switch]$SkipTests, [switch]$NoToken)
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -29,7 +32,8 @@ function Run {
 # ---------------------------------------------------------------- 1. Python
 Step '1/8 Python 3.10-3.13'
 function Find-Python {
-    foreach ($c in @(@('py', '-3.12'), @('py', '-3.11'), @('py', '-3.13'), @('python'), @('python3'))) {
+    $own = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'   # where python.org's installer puts it
+    foreach ($c in @(@('py', '-3.12'), @('py', '-3.11'), @('py', '-3.13'), @('python'), @('python3'), @($own))) {
         if (-not (Get-Command $c[0] -ErrorAction SilentlyContinue)) { continue }
         $args_ = @($c | Select-Object -Skip 1)
         try { $v = & $c[0] @args_ -c 'import sys; print(sys.version_info[0] * 100 + sys.version_info[1])' 2>$null } catch { continue }
@@ -39,10 +43,27 @@ function Find-Python {
 }
 $py = Find-Python
 if (-not $py) {
-    Write-Host 'No suitable Python found. Installing Python 3.12 for your user with winget...'
-    Run winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
-    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
-    $py = Find-Python
+    Write-Host 'No suitable Python found. Installing Python 3.12 for your user (no admin needed)...'
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        & winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
+        $py = Find-Python
+    }
+    if (-not $py) {
+        # No winget (or it failed): python.org's own installer, checked by its Python Software Foundation signature
+        $url = 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe'
+        $exe = Join-Path $env:TEMP 'python-3.12.10-amd64.exe'
+        Write-Host "  Downloading $url"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing
+        $sig = Get-AuthenticodeSignature $exe
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') { Remove-Item $exe; throw 'The Python download is not signed by python.org: run setup again.' }
+        $p = Start-Process $exe -ArgumentList '/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_launcher=1', 'Include_test=0' -Wait -PassThru
+        Remove-Item $exe -ErrorAction SilentlyContinue
+        if ($p.ExitCode -ne 0) { throw "Python setup failed ($($p.ExitCode))." }
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
+        $py = Find-Python
+    }
     if (-not $py) { throw 'Python installed but not found. Open a new PowerShell window and rerun install.ps1.' }
 }
 $pyArgs = @($py | Select-Object -Skip 1)
@@ -63,8 +84,10 @@ if ($LASTEXITCODE -ne 0) { Write-Warning 'Some downloads failed. Rerun install.p
 
 # ---------------------------------------------------------------- 4. tests
 Step '4/8 Tests'
-& $vpy -m pytest -q
-if ($LASTEXITCODE -ne 0) { Write-Warning 'Some tests failed: see above. Send the output to Claude.' }
+if ($SkipTests) { Write-Host 'Skipped.' } else {
+    & $vpy -m pytest -q
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Some tests failed: see above. Send the output to Claude.' }
+}
 
 # ---------------------------------------------------------------- 5. IndicOCR
 Step '5/8 IndicOCR: 8-bit build (~1.1 GB) + original weights (~1.9 GB), no login on this PC'
@@ -81,7 +104,7 @@ if ($SkipOCR) {
     if ($ModelsFrom) { $origArgs = @('--from', $ModelsFrom) }
     & $vpy scripts\setup_original.py @origArgs
     $tries = 0
-    while (($LASTEXITCODE -eq 3 -or $LASTEXITCODE -eq 4) -and $tries -lt 3) {
+    while (($LASTEXITCODE -eq 3 -or $LASTEXITCODE -eq 4) -and $tries -lt 3 -and -not $NoToken) {
         $tries++
         Write-Host ''
         Write-Host '  The original IndicOCR model needs a free Hugging Face read token (asked once; never saved).' -ForegroundColor Yellow

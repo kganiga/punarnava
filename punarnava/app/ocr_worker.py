@@ -23,7 +23,7 @@ def main():
 
     ocr.ocr_pdf(book / "source.pdf", book, pages=opts.get("pages", ""), dpi=int(opts.get("dpi", ocr.DPI)),
                 clean=not opts.get("no_clean", False), progress=report, should_stop=stop.exists,
-                proofread=opts.get("proofread"))
+                proofread=opts.get("proofread"), text_layer=not opts.get("no_text_layer", False))
 
 
 if __name__ == "__main__":

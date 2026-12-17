@@ -51,6 +51,9 @@ let prefs = { motion: true };
 const systemReduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const motion = () => prefs.motion !== false && !systemReduced;
 function applyPrefs() {
+  document.documentElement.dataset.theme = prefs.theme === "paper" ? "paper" : "dark";
+  document.documentElement.style.setProperty("--text-size", (prefs.text_size || 17) + "px");
+  if ($("#themeToggle")) $("#themeToggle").checked = prefs.theme !== "paper";
   document.body.classList.toggle("calm", !motion());
   $("#motionToggle").checked = motion();
   $("#motionToggle").disabled = systemReduced;
@@ -62,6 +65,7 @@ function applyPrefs() {
 $("#rwrToggle").onchange = async e => { prefs.review_while_reading = e.target.checked; try { await api("set_pref", "review_while_reading", e.target.checked); } catch { /* kept for this session */ } toast(e.target.checked ? "Each page goes to Review as soon as it is read" : "Review waits until you clean and check the book"); };
 $("#paraToggle").onchange = async e => { prefs.live_paragraphs = e.target.checked; try { await api("set_pref", "live_paragraphs", prefs.live_paragraphs); } catch { /* kept for this session */ } toast(e.target.checked ? "Paragraphs will show as they are read, from the next reading run" : "Pages will show when each is finished, from the next reading run"); };
 $("#proofToggle").onchange = async e => { prefs.proofread = e.target.checked; try { await api("set_pref", "proofread", prefs.proofread); } catch { /* kept for this session */ } };
+$("#themeToggle").onchange = async e => { prefs.theme = e.target.checked ? "dark" : "paper"; applyPrefs(); try { await api("set_pref", "theme", prefs.theme); } catch { /* kept for this session */ } };
 $("#motionToggle").onchange = async e => { prefs.motion = e.target.checked; applyPrefs(); try { await api("set_pref", "motion", prefs.motion); } catch { /* kept for this session */ } };
 
 function countUp(el, to, ms = 900) {
@@ -88,8 +92,9 @@ const REASONS = {
   junk_char: ["Stray symbols / debris", "#9b2c1f"], bad_start: ["Starts with vowel sign", "#b5432c"],
   mixed_script: ["Latin or digits mixed in", "#c76a3a"], near_frequent: ["1 letter from a common word", "#8a5a00"], near_common: ["Common word, 1 letter from another", "#b08a4a"],
   known_error: ["Fixed before", "#6b4a8a"], weak_spelling: ["Possible misspelling", "#2d5a8a"],
-  unknown_rare: ["Not in dictionary", "#9a8f7d"], other_script: ["Read as another script", "#a03a5a"],
+  auto_fixed: ["Fixed automatically (book evidence)", "#2f6f5e"], unknown_rare: ["Not in dictionary", "#9a8f7d"], other_script: ["Read as another script", "#a03a5a"],
   unpaired_quote: ["Quotation mark without its pair", "#6a6f8a"],
+  ocr_loop: ["Reading got stuck repeating: check the scan", "#7a1f1f"],
 };
 const STATUS = { known: "In dictionary", inflected: "Known word + ending", book: "Frequent in this book", unknown: "Not found" };
 const FROM = { pdf: "the PDF's details", filename: "the file name", "title page": "the title page" };
@@ -249,25 +254,29 @@ async function openBook(id, tab) {
 
 function renderBook(enter) {
   const b = state.book;
-  if (!b) {
-    $("#main").innerHTML = `<div class="empty view-enter"><img src="/icon.svg" width="96" height="96" alt=""><div class="big">పునర్నవ</div>
-      <p>Old Telugu books, made new again.</p><p class="small muted">Add a scanned PDF to begin. Everything runs on this computer.</p>
-      <button class="primary" onclick="addBookDialog()">${ic("plus")} Add a scanned book</button></div>`;
-    return;
-  }
+  $("#main").classList.add("studio-wrap");
+  if (!b) { $("#main").classList.remove("fit"); $("#mainScroll").classList.remove("fit"); renderHome(); return; }
   const tabs = [["overview", "Overview"], ["live", "Live reading"], ["compare", "Read & compare"]];
   $("#main").innerHTML = `<div class="${enter ? "view-enter" : ""}">
+    <div class="strip" id="strip">${state.stripHtml = stripHtml()}</div>
+    <section class="stage-panel">
     <div class="head"><div class="grow"><h2>${esc(b.title)}</h2><div class="by">${b.author ? esc(b.author) : `<a href="#" id="addAuthor" class="small">+ add author</a>`}</div></div>
+      <div class="seg" role="tablist">${tabs.map(([k, l]) => `<button class="${state.tab === k ? "on" : ""}" data-tab="${k}">${l}${k === "live" && isRunning("ocr") ? ' <span class="busy-dot"></span>' : ""}</button>`).join("")}</div>
       <div class="row"><button class="ghost" id="editBtn">${ic("edit")} Details</button><button class="ghost" data-open="">${ic("folder")} Folder</button>
       <button class="primary" id="reviewTop" ${!b.flagged ? "disabled" : ""}>Review${b.flags_open ? ` · ${b.flags_open}` : ""}</button></div></div>
-    <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${state.tab === k ? "on" : ""}" data-tab="${k}">${l}${k === "live" && isRunning("ocr") ? ' <span class="busy-dot"></span>' : ""}</button>`).join("")}</div>
-    <div id="tabBody"></div></div>`;
+    <div id="tabBody"></div></section>
+    <div class="tele" id="tele"></div><div id="below"></div></div>`;
+  bindStrip();
+  if (enter) sweepIn($("#strip"));
   $$("[data-tab]").forEach(el => el.onclick = () => { state.tab = el.dataset.tab; renderBook(); });
   $$("[data-open]").forEach(el => el.onclick = () => api("open_path", b.id, el.dataset.open).catch(e => toast(e.message)));
   $("#editBtn").onclick = editDialog;
   $("#addAuthor") && ($("#addAuthor").onclick = e => { e.preventDefault(); editDialog(); });
   $("#reviewTop").onclick = () => openReview();
+  $("#main").classList.toggle("fit", state.tab !== "overview");      // work screens fit the window; the overview scrolls as a page
+  $("#mainScroll").classList.toggle("fit", state.tab !== "overview");
   ({ overview: renderOverview, live: renderLive, compare: renderCompare })[state.tab]();
+  if (state.tab === "overview") renderTele();
 }
 const isRunning = kind => state.job?.running && state.job.book === state.current && (!kind || state.job.kind === kind);
 
@@ -292,18 +301,21 @@ function steps(b) {
     { k: "finish", t: "Finish & learn", s: st(b.approved, "finish"), d: b.approved ? "lexicon updated" : "teach the lexicon",
       btn: [["Finish", "finish", b.flagged]] },
     { k: "publish", t: "Publish", s: st(b.epub || b.pdf, "publish"), d: b.pdf || b.epub ? "files ready below" : "6×9 PDF · EPUB · DOCX · MD · TXT",
-      btn: [[b.pdf || b.epub ? "Remake" : "Make", "publish", b.cleaned]] },
+      btn: b.final ? [["Make files", "publish", true], ["Reopen for editing", "reopen", true]]
+        : [[b.pdf || b.epub ? "Remake" : "Make", "publish", b.cleaned], ["Parts…", "structure", b.cleaned],
+           ...(b.pdf || b.epub ? [["Publish final copy…", "final", true]] : [])] },
   ];
 }
 const FORMATS = [["pdf", "PDF", "6×9 print"], ["epub", "EPUB", "e-reader"], ["docx", "Word", "editable"], ["md", "Markdown", "plain text with headings"], ["txt", "Text", "plain text"]];
 function filesRow(b) {
   const have = FORMATS.filter(([f]) => b[f]);
-  if (!have.length) return "";
+  if (!have.length && !b.flagged) return "";
   const early = b.ocr_done < b.pages ? `<span class="small warn">Made before every page was read (${b.ocr_done}/${b.pages}). Remake it when reading is done.</span>`
     : b.flags_open ? `<span class="small muted">${fmt(b.flags_open)} words not reviewed yet. Remake after review for the cleanest text.</span>` : "";
   return `<div class="files"><span class="files-l">${ic("check")} Your files</span>
     ${have.map(([f, l, d]) => `<button class="file-chip" data-act="open:book.${f}" title="Open the ${l} file (${d})"><b>${l}</b><span>${d}</span></button>`).join("")}
-    <button class="ghost" data-act="open:" title="Show the book's folder">Show in folder</button>${early}</div>`;
+    ${b.flagged ? `<button class="file-chip" data-act="report" title="Which pages to proofread first, and everything auto-clean changed"><b>Quality report</b><span>pages to check first</span></button>` : ""}
+    <button class="ghost" data-act="open:" title="Show the book's folder">Show in folder</button>${have.length ? early : ""}</div>`;
 }
 function nextStep(b) {
   if (isRunning()) return [ic("live"), `Working: ${state.job.kind}`, state.job.message || "…"];
@@ -317,6 +329,18 @@ function nextStep(b) {
   return [ic("check"), "This book is done", "Open the PDF or EPUB, or add the next book."];
 }
 
+function loopNote(b) {
+  // pages whose OCR got stuck repeating itself ("... ... ..."): read only those again
+  const l = b.loops || {}, bad = l.pages || [], tried = l.retried || [];
+  if (!bad.length && !tried.length) return "";
+  const list = a => a.slice(0, 12).join(", ") + (a.length > 12 ? "…" : "");
+  return `<div class="next loopnote"><div class="ic-round">${ic("undo")}</div><div class="grow">
+    ${bad.length ? `<b>${bad.length} page${bad.length > 1 ? "s" : ""} got stuck repeating the same thing (page ${list(bad)})</b>
+    <span class="small muted">Repair reads only these pages again, with a guard against repeating. Every other page and your review work stay as they are.</span>` : ""}
+    ${tried.length ? `<span class="small muted">Still repeating after a second reading: page ${list(tried)}. The repeats are left out of the book and Review shows each place to check against the scan.</span>` : ""}
+    </div>${bad.length ? `<button class="primary" data-act="repair" ${isRunning() ? "disabled" : ""}>Repair ${bad.length} page${bad.length > 1 ? "s" : ""}</button>` : ""}</div>`;
+}
+
 function renderOverview() {
   const b = state.book, s = state.stats || {};
   const ss = steps(b);
@@ -326,8 +350,9 @@ function renderOverview() {
   const act = ss.findIndex(x => x.s === "active");
   const fill = Math.max(0, (Math.max(lastDone, act) + (act >= 0 ? 0.5 : 0)) / 5 * 100);
   const [icn, title, sub] = nextStep(b);
-  $("#tabBody").innerHTML = `
-    <div class="stats">
+  const finished = b.pdf || b.epub || b.docx;
+  $("#tabBody").innerHTML = `${finished ? doneHeroHtml(b, s) : ""}
+    <div class="stats" ${finished ? "hidden" : ""}>
       ${[["Pages", b.pages], ["Aksharas", s.aksharas], ["Words", s.words], ["Unique words", s.unique],
          ["To review", b.flags_open, "accent"], ["Lexicon", s.dictionary?.words]].map(([l, v, c]) =>
         `<div class="stat ${c || ""}"><div class="v" data-count="${v || 0}">0</div><div class="l">${l}</div></div>`).join("")}
@@ -340,8 +365,9 @@ function renderOverview() {
           <div class="nb">${x.btn.map(([l, k, ok], j) => `<button ${x.s === "ready" && j === 0 && ok ? 'class="primary"' : ""} data-act="${k}" ${!ok || (isRunning() && !k.startsWith("open")) ? "disabled" : ""}>${l}</button>`).join("")}</div>
         </div>`).join("")}
       </div>
-      <div class="next"><div class="ic-round">${icn}</div><div class="grow"><b>${esc(title)}</b><span class="small muted">${esc(sub)}</span></div></div>
-      ${filesRow(b)}
+      ${loopNote(b)}
+      ${finished ? "" : `<div class="next"><div class="ic-round">${icn}</div><div class="grow"><b>${esc(title)}</b><span class="small muted">${esc(sub)}</span></div></div>
+      ${filesRow(b)}`}
       <div id="jobbar" class="jobbar"></div>
     </div>
     <div class="grid2">
@@ -351,14 +377,13 @@ function renderOverview() {
       <div class="panel"><h3>Review progress</h3>${renderDonut(b)}</div>
     </div>
     <div class="grid2">
-      <div class="panel"><h3>OCR speed <span class="pill">${s.avg_seconds ? s.avg_seconds + " s/page" : "–"}</span>
-        ${s.avg_seconds ? `<span class="small muted">≈ ${(s.avg_seconds * 250 / 3600).toFixed(1)} h for 250 pages</span>` : ""}</h3>
-        ${sparkline((b.timing || []).map(t => t.seconds), 520, 90)}</div>
       <div class="panel"><h3>Dictionary</h3>${dictSources(s.dictionary)}</div>
+      <div class="panel"><h3>Auto-clean</h3><p class="small muted" style="margin:0">${b.autofix_log.length ? `${b.autofix_log.length} changes logged (page numbers, running headers, stamps, broken lines). Every one is listed below; nothing is removed silently.` : "Not run yet. It removes page numbers, running headers and stamps, and joins broken lines."}</p></div>
     </div>
     ${b.autofix_log.length ? `<details><summary>Auto-clean log: ${b.autofix_log.length} changes, nothing removed silently</summary><table>${b.autofix_log.map(e =>
       `<tr><td>p.${e.page}</td><td>${e.action.replaceAll("_", " ")}</td><td class="te">${esc(e.text)}</td></tr>`).join("")}</table></details>` : ""}`;
   requestAnimationFrame(() => {
+    if (!$("#trackFill")) return;          // the view changed before this frame
     $("#trackFill").style.width = fill + "%";
     $$("#bars i").forEach(i => i.style.width = i.dataset.w);
     const tc = $("#trustCommon");
@@ -370,7 +395,9 @@ function renderOverview() {
     const dc = $("#donutArc"); if (dc) dc.style.strokeDashoffset = dc.dataset.off;
     animateCounters($("#tabBody"));
   });
-  $$("[data-act]").forEach(el => el.onclick = () => act2(el.dataset.act));
+  $$("#tabBody [data-act]").forEach(el => el.onclick = () => act2(el.dataset.act));
+  $$("#tabBody [data-go]").forEach(el => el.onclick = () => { state.tab = el.dataset.go; renderBook(); });
+  if ($(".done-hero")) sweepIn($(".done-hero"));
   renderJobBar();
 }
 function renderBars(by) {
@@ -413,9 +440,23 @@ function dictSources(d) {
 /* ---------- jobs ---------- */
 async function act2(k) {
   if (k.startsWith("open:")) return api("open_path", state.book.id, k.slice(5)).catch(e => toast(e.message));
+  if (k === "add") return addBookDialog();
+  if (k === "report") return api("quality_report", state.book.id, true).catch(e => toast(e.message));
   if (k === "review") return openReview();
   if (k === "reread-all") return rereadPages("all");
+  if (k === "repair") {
+    try { await api("repair", state.book.id); state.tab = "live"; state.job = await api("job_status"); renderBook(); poll(); }
+    catch (e) { toast(e.message); }
+    return;
+  }
   if (k === "review-skip") return skipReviewDialog();
+  if (k === "structure") return structureDialog();
+  if (k === "final") return finalDialog();
+  if (k === "reopen") {
+    if (!confirm("Unpack the work data and make the page scans again from the PDF, so Review and Read & compare work again?")) return;
+    try { await api("start_job", state.book.id, "reopen", {}); state.job = await api("job_status"); renderBook(); poll(); } catch (e) { toast(e.message); }
+    return;
+  }
   if (k === "ocr-pick") return pagesDialog("read");
   const opts = {}; let kind = k;
   if (k === "ocr-test") { kind = "ocr"; opts.pages = "1-5"; }
@@ -435,7 +476,7 @@ async function poll() {
   if (state.view === "queue") renderQueue(await api("queue_list"));
   if (state.view === "book" && state.book) {
     if (state.tab === "live") await refreshLive();
-    else if (state.tab === "overview") renderJobBar();
+    else if (state.tab === "overview") { renderJobBar(); renderStrip(); renderTele(); }
   }
   if (state.job.running) state.pollTimer = setTimeout(poll, state.job.kind === "ocr" ? 2000 : 900);
   else state.pollTimer = null;
@@ -546,32 +587,29 @@ function penWrite(scanEl, textEl) {
 function renderLive() {
   state.live = state.live || { follow: true, shown: 0, latest: 0, reading: 0, readingImg: null, since: null, offset: 0, avg: 0 };
   $("#tabBody").innerHTML = `
-    <div class="panel live-head">
-      <div class="ring"><svg width="104" height="104" viewBox="0 0 132 132"><circle cx="66" cy="66" r="56" fill="none" stroke="var(--paper-2)" stroke-width="11"/>
-        <circle id="ringArc" cx="66" cy="66" r="56" fill="none" stroke="var(--accent)" stroke-width="11" stroke-linecap="round" stroke-dasharray="351.9" stroke-dashoffset="351.9" transform="rotate(-90 66 66)"/></svg>
-        <div class="c"><div><b id="ringPct">0%</b><br><span>of the book</span></div></div></div>
-      <div class="live-stats">
-        <div class="stat"><div class="v" id="lsPages">0</div><div class="l">pages read</div></div>
-        <div class="stat"><div class="v" id="lsSpeed">–</div><div class="l">per page (recent)</div></div>
-        <div class="stat"><div class="v" id="lsEta">–</div><div class="l">left for the book</div></div>
-        <div class="stat accent"><div class="v" id="lsAks">0</div><div class="l">aksharas read</div></div></div>
-      <div class="nowbox" id="now"></div>
-    </div>
-    <div class="panel" style="margin-top:12px">
-      <div class="row"><h3 style="margin:0">Pages</h3><span class="small muted grow">Colour shows speed: green fast, amber slow. Click a read page to see it below.</span><div class="row" id="liveBtns">${liveButtons()}</div></div>
-      <div class="pages-grid" id="pgrid"></div>
-    </div>
-    <div class="pair-nav">
-      <button id="lvPrev" title="Previous read page">${ic("prev")}</button>
-      <div class="grow"><b id="lvTitle">Scan and text</b> <span class="small muted" id="lvSub"></span></div>
+    <div class="studio-bar">
+      <div class="pg-nav"><button id="lvPrev" title="Previous read page">${ic("prev")}</button><b id="lvTitle">Page –</b><button id="lvNext" title="Next read page">${ic("next")}</button></div>
+      <span class="sub grow" id="lvSub"></span>
       <label class="switch" title="Jump to each page as soon as it is read"><input type="checkbox" id="lvFollow"><span></span> Follow live</label>
-      <button id="lvNext" title="Next read page">${ic("next")}</button>
+      ${textTools()}
+      <div class="row" id="liveBtns">${liveButtons()}</div>
     </div>
-    <div class="pair">
-      <div class="scan" id="lvScan"><div class="none">The scan of each page appears here as soon as it is read.</div></div>
-      <div class="text plain" id="lvText"><p class="muted">Its text appears here, beside it. Hover a paragraph to see where it is on the scan.</p></div>
-    </div>
+    <div class="studio">
+      <div class="scan-col"><div class="col-h"><span class="cap">Original scan</span><span class="tiny muted grow" id="lvScanNote"></span>${zoomTools()}</div>
+        <div class="scan zoomable" id="lvScan"><div class="none">The scan of each page appears here as soon as it is read.</div></div></div>
+      <div class="text-col ${prefs.text_paper ? "paper" : ""}" id="lvCol"><div class="col-h"><span class="cap">Emerging Unicode text · <span class="te">పునర్నవ</span></span><span class="tiny muted" id="lvChars"></span></div>
+        <div class="text plain" id="lvText"><p class="muted">Its text appears here, beside it. Hover a paragraph to see where it is on the scan.</p></div>
+        <div class="gloss" id="lvGloss"></div></div>
+    </div>`;
+  $("#below").innerHTML = `
+    <details class="pages-panel" ${state.live.gridOpen ? "open" : ""}><summary>All pages · colour shows speed: teal fast, saffron slow. Click a read page to open it.</summary>
+      <div class="pages-grid" id="pgrid"></div></details>
     <details class="logbox"><summary>Log</summary><pre class="ticker" id="ticker"></pre></details>`;
+  $(".pages-panel").ontoggle = e => { state.live.gridOpen = e.target.open; };
+  initZoomable($("#lvScan"));
+  $("#tele").innerHTML = liveTeleHtml();
+  sweepIn($("#tele"));
+  bindTextTools();
   $$("[data-act]").forEach(el => el.onclick = () => act2(el.dataset.act));
   const sb = $("#stopLive"); if (sb) sb.onclick = () => api("stop_job").then(() => toast("Stopping after this page…"));
   const sn = $("#stopNow"); if (sn) sn.onclick = stopNow;
@@ -601,7 +639,7 @@ async function refreshLive() {
   if (!$("#pgrid")) return;
   const S = state.live;
   const L = await api("live", state.current, S.latest, S.reading);
-  if (!$("#pgrid")) return;
+  if (!$("#pgrid") || state.live !== S) return;
   const running = L.job.running && L.job.book === state.current && L.job.kind === "ocr";
   const pct = L.pages ? Math.round(100 * L.done.length / L.pages) : 0;
   $("#ringArc").style.strokeDashoffset = 351.9 * (1 - pct / 100);
@@ -653,6 +691,10 @@ async function refreshLive() {
       else if (S.latest && (S.shown !== S.latest || S.shownReading)) showLivePage(S.latest, false);
     }
   } else if (!S.shown && L.done.length) showLivePage(S.latest || L.done[L.done.length - 1], false);
+  if (state.stats && L.page_aksharas) state.stats.page_aksharas = L.page_aksharas;
+  renderStrip({ done: L.done.length, aksharas: L.aksharas, avg: S.avg, reading: running ? L.reading : 0 });
+  if ($("#lvSpeed")) $("#lvSpeed").innerHTML = speedChart(L.timing, L.pages);
+  if ($("#lvLanes")) $("#lvLanes").innerHTML = lanesHtml(state.book, { done: L.done.length, running });
   $("#ticker").textContent = (L.job.book === state.current ? L.job.log : []).slice(-14).join("\n");
   $("#ticker").scrollTop = 1e6;
   $("#liveBtns").innerHTML = liveButtons();
@@ -664,26 +706,28 @@ function renderNow(running) {
   const S = state.live, el = $("#now");
   if (!el) return;
   clearInterval(S.tick);
+  const b = state.book;
   if (!running || !S.reading) {
-    const b = state.book;
-    el.innerHTML = `<div class="now-idle">${b.ocr_done >= b.pages && b.pages ? `${ic("check")} Every page is read.` : `Not reading right now.${b.ocr_done ? " Continue any time: finished pages are kept." : ""}`}</div>`;
+    $("#nowClock").textContent = clock((b.timing || []).reduce((a, t) => a + (t.seconds || 0), 0));
+    $("#nowCap").textContent = b.ocr_done >= b.pages && b.pages ? "All pages read" : "Not reading";
+    $("#nowCap").className = "cap" + (b.ocr_done >= b.pages && b.pages ? " ok" : "");
+    el.innerHTML = `<div class="now-idle tiny">${b.ocr_done >= b.pages && b.pages ? "Total reading time for the book." : `Reading time so far.${b.ocr_done ? " Continue any time: finished pages are kept." : ""}`}</div>`;
     return;
   }
-  el.innerHTML = `<div class="now-card">
+  $("#nowCap").textContent = `Reading · page ${S.reading}`;
+  $("#nowCap").className = "cap";
+  el.innerHTML = `<div class="now-mini">
       <div class="now-thumb">${S.readingImg ? `<img src="${S.readingImg}" alt="">` : ""}<div class="sweep"></div></div>
-      <div class="grow"><div class="small muted">Reading now</div><div class="now-p">Page ${S.reading}</div>
-        <svg class="leaf" viewBox="0 0 240 26" aria-hidden="true"><rect x="1" y="2" width="238" height="22" rx="11"/>
-          <circle cx="40" cy="13" r="2.2"/><circle cx="200" cy="13" r="2.2"/>
-          <path class="etch" d="M14 9 H232"/><path class="etch e2" d="M14 13 H34 M46 13 H194 M206 13 H230"/><path class="etch e3" d="M14 17 H226"/></svg>
-        <div class="now-bar"><i id="nowBar"></i></div><div class="tiny muted" id="nowTxt"></div></div></div>`;
+      <div class="grow"><div class="now-bar"><i id="nowBar"></i></div><div class="tiny muted" id="nowTxt"></div></div></div>`;
   const tick = () => {
     if (!$("#nowBar")) return clearInterval(S.tick);
     const el2 = S.since ? Date.now() / 1000 + S.offset - S.since : 0;
     const k = S.avg ? Math.min(0.97, el2 / S.avg) : 0;
     $("#nowBar").style.width = (S.avg ? 100 * k : 8) + "%";
+    $("#nowClock").textContent = clock(el2);
     moveReadLine();
-    $("#nowTxt").textContent = !S.avg ? `${clock(el2)} so far` : el2 < S.avg
-      ? `${clock(el2)} so far · about ${dur(S.avg - el2)} left (estimate)` : `${clock(el2)} so far · longer than usual: a dense page`;
+    $("#nowTxt").textContent = !S.avg ? `${clock(el2)} on this page so far` : el2 < S.avg
+      ? `about ${dur(S.avg - el2)} left on this page (estimate)` : `longer than usual: a dense page`;
   };
   tick(); S.tick = setInterval(tick, 1000);
 }
@@ -691,8 +735,9 @@ async function showReadingPage(p) {
   // the page OCR is working on right now: its full scan on the left, a "being read" card on the right
   const S = state.live; S.shown = p; S.shownReading = true;
   $$("#pgrid .pg.shown").forEach(x => x.classList.remove("shown")); $(`#pgrid .pg[data-p="${p}"]`)?.classList.add("shown");
-  $("#lvTitle").textContent = `Page ${p}`;
+  $("#lvTitle").textContent = `Page ${p} / ${state.book.pages}`;
   $("#lvSub").textContent = "being read now · paragraphs appear as they are read";
+  if ($("#lvGloss")) $("#lvGloss").innerHTML = "";
   $("#lvText").classList.remove("writing");
   $("#lvText").innerHTML = `<div class="reading-card">
       <svg class="leaf big" viewBox="0 0 240 26" aria-hidden="true"><rect x="1" y="2" width="238" height="22" rx="11"/>
@@ -718,6 +763,7 @@ async function showReadingPage(p) {
   moveReadLine();
 }
 function renderPreview() {
+  if (!state.live) return;                 // another book was opened meanwhile
   // paragraphs appear as the reader finishes them; their boxes on the scan show what is done
   const S = state.live, P = S.preview, sv = $("#lvScan .sv.reading"), draft = $("#rcDraft");
   if (!P || !draft) return;
@@ -744,6 +790,7 @@ function renderPreview() {
   if (sv && S.drafted) $("#readLine")?.classList.add("hide");
 }
 function moveReadLine() {
+  if (!state.live) return;                 // another book was opened meanwhile
   // an estimate only: OCR reports no position, so the line follows elapsed time / typical page time
   const S = state.live, el = $("#readLine");
   if (!S.since) return;
@@ -764,9 +811,14 @@ async function showLivePage(p, reveal) {
   $$("#pgrid .pg.shown").forEach(x => x.classList.remove("shown")); $(`#pgrid .pg[data-p="${p}"]`)?.classList.add("shown");
   const C = await api("compare", state.current, p, true);
   if (!$("#lvScan") || S.shown !== p) return;
-  $("#lvTitle").textContent = pageName(C.number || p);
+  $("#lvTitle").textContent = `${pageName(C.number || p)} / ${state.book.pages}`;
   $("#lvSub").textContent = [C.raw ? "raw OCR text, before auto-clean" : "cleaned text", S.follow && p === S.latest ? "just read" : ""].filter(Boolean).join(" · ");
+  const chars = (C.paragraphs || []).reduce((a, x) => a + (x.text || "").length, 0);
+  if ($("#lvChars")) $("#lvChars").textContent = chars ? `${fmt(chars)} characters` : "";
+  if ($("#lvScanNote")) $("#lvScanNote").textContent = `${(C.blocks || []).length} blocks found`;
   renderPair($("#lvScan"), $("#lvText"), C, { reveal });
+  if (reveal && motion()) flyLetters((C.paragraphs || []).map(x => x.text || "").join(" "));
+  showGlossary(p);
 }
 
 /* ---------- words + dictionary card ---------- */
@@ -788,10 +840,12 @@ function wordsHtml(text, tokens, marks = {}, range = null) {
   }
   return out + esc(text.slice(pos));
 }
-function dictCard(L, { compareTo, onUse } = {}) {
+function dictCard(L, { compareTo, onUse, typed } = {}) {
   const ref = compareTo ? new Set(compareTo) : null;
   return `<div class="dict rv-card">
     <div class="row"><div class="word grow">${esc(L.word)}</div><button class="ghost small copy-w" title="Copy this word (Ctrl+C)">Copy</button><span class="status-badge ${L.status}">${STATUS[L.status]}</span></div>
+    ${typed ? `<div class="sec typed"><h5>Change this word</h5><div class="fix-row"><input class="te" id="dFix" value="${esc(L.word)}" spellcheck="false" aria-label="Correct word"><button class="primary" id="dFixGo">Replace</button></div>
+      <label class="tiny muted fix-all"><input type="checkbox" id="dFixAll" ${state.book?.cleaned ? "" : "disabled"}> every “${esc(L.word)}” in the book${state.book?.cleaned ? (L.in_book > 1 ? ` (${L.in_book}×)` : "") : " (after auto-clean)"}</label></div>` : ""}
     <div class="aks">${L.aksharas.map((a, i) => `<span class="ak ${ref && !ref.has(a) ? "diff" : ""}" style="animation-delay:${i * 40}ms">${esc(a)}</span>`).join("")}</div>
     ${L.stem ? `<div class="sec"><h5>Breakdown</h5><span class="te" style="font-size:17px">${esc(L.stem.stem)}</span> <span class="muted">+</span> <span class="pill blue te" style="font-size:14px">${esc(L.stem.ending)}</span></div>` : ""}
     <div class="sec"><h5>Found in</h5>${L.sources.length ? `<div class="row">${L.sources.map(s => `<span class="pill ok">${esc(s)}</span>`).join("")}</div>` : `<span class="small muted">no word list${L.in_book ? `, but appears ${L.in_book}× in this book` : ""}</span>`}</div>
@@ -814,6 +868,16 @@ function bindDict(root, L, { onUse, confirm } = {}) {
     $("#useNo", ask).onclick = () => { ask.hidden = true; b.classList.remove("picked"); };
     $("#useYes", ask).focus();
   });
+  const fx = $("#dFix", root);
+  if (fx && onUse) {
+    const go = () => {
+      const v = fx.value.trim();
+      if (!v || v === L.word) { fx.focus(); fx.select(); return; }
+      onUse(v, $("#dFixAll", root)?.checked);
+    };
+    $("#dFixGo", root).onclick = go;
+    fx.onkeydown = e => { if (e.key === "Enter") go(); e.stopPropagation(); };
+  }
   const a = $("#dApprove", root);
   if (a) a.onclick = async () => { await api("approve_word", L.word); toast(`“${L.word}” added to your lexicon`); a.disabled = true; };
 }
@@ -824,9 +888,14 @@ async function showLookup(root, word, opts = {}) {
   const cp = $(".copy-w", root); if (cp) cp.onclick = () => copyText(L.word);
 }
 
-async function replaceInCompare(C, word, at, value) {
+async function replaceInCompare(C, word, at, value, everywhere = false) {
   // only on the user's click: swaps this one word in the page text, with Undo
   try {
+    if (everywhere) {
+      if (!await confirmBox("Replace in the whole book?", `Every “${esc(word)}” in the book becomes “${esc(value)}”. To undo, replace it back the same way.`, "Replace all", false)) return;
+      const r = await api("replace_everywhere", state.current, word, value);
+      await loadCompare(); toast(`Replaced ${r.count} × “${word}” with “${value}”`); return;
+    }
     const r = await api("replace_word", state.current, C.page, at.para, at.start, word, value);
     await loadCompare();
     toast(`Replaced “${word}” with “${value}”`, { label: "Undo", run: async () => {
@@ -845,9 +914,13 @@ async function renderCompare() {
     <button id="cReread" class="ghost" title="Read this page again with the latest OCR fixes">${ic("undo")} Read this page again</button></div>
     <div class="lg"><span><span class="w unknown">ఉదా</span> not in dictionary</span><span><span class="w inflected">ఉదా</span> known + ending</span>
       <span><span class="w flag-high">ఉదా</span> flagged high</span><span><span class="w flag-low">ఉదా</span> flagged low</span><span><span class="w fixed">ఉదా</span> fixed</span><span>· click a word: it is outlined on the scan and looked up</span></div>
-    <div class="cmp" style="margin-top:12px"><div class="scan" id="cScan"><div class="skeleton" style="height:520px"></div></div>
-      <div class="text" id="cText"><div class="skeleton" style="height:300px"></div></div>
-      <div id="cDict"><div class="dict"><p class="small muted">Click a word in the text to see its dictionary check.</p></div></div></div>`;
+    <div class="cmp"><div class="pane"><div class="col-h"><span class="cap grow">Original scan</span>${zoomTools()}</div>
+        <div class="scan zoomable" id="cScan"><div class="skeleton" style="height:520px"></div></div></div>
+      <div class="pane"><div class="col-h"><span class="cap grow">Text · click a word to check or change it</span>${textTools(false)}</div>
+        <div class="text" id="cText"><div class="skeleton" style="height:300px"></div></div></div>
+      <div class="pane dict-pane" id="cDict"><div class="dict"><p class="small muted">Click a word in the text to see its dictionary check, or to type a correction.</p></div></div></div>`;
+  initZoomable($("#cScan")); bindTextTools($(".cmp"));
+  $("#cScan").addEventListener("click", () => $("#cDict").classList.remove("open"));
   const go = p => { state.cmpPage = Math.max(1, Math.min(p, +$("#cRange").max)); loadCompare(); };
   $("#cPrev").onclick = () => go(state.cmpPage - 1); $("#cNext").onclick = () => go(state.cmpPage + 1);
   $("#cReread").onclick = () => state.cmp && rereadPages([state.cmp.number || state.cmp.page]);
@@ -866,7 +939,7 @@ async function loadCompare() {
   $("#cPic").innerHTML = `${ic("page")} ${isPic ? "Read as text instead" : "Keep as picture"}`; $("#cRange").max = C.pages; $("#cRange").value = C.page;
   const byPara = {};
   C.flags.forEach(f => { (byPara[f.para] ||= {})[f.start] = f.decision ? "fixed" : f.priority === "high" ? "flag-high" : "flag-low"; });
-  renderPair($("#cScan"), $("#cText"), C, { marks: byPara, onWord: (w, at) => showLookup($("#cDict"), w, { onUse: v => replaceInCompare(C, w, at, v), confirm: true }) });
+  renderPair($("#cScan"), $("#cText"), C, { marks: byPara, onWord: (w, at) => ($("#cDict").classList.add("open"), showLookup($("#cDict"), w, { onUse: (v, all) => replaceInCompare(C, w, at, v, all), confirm: true, typed: true })) });
   const P = C.proofread;
   if (P && P.changes) {
     const acc = P.changes.filter(c => c.status === "accepted"), rej = P.changes.filter(c => c.status !== "accepted");
@@ -1440,6 +1513,59 @@ async function togglePicture(n) {
 }
 
 /* ---------- skip review ---------- */
+const ROLE_NAMES = { cover: "Cover", front: "Front matter", body: "Story", back: "End matter" };
+async function structureDialog() {
+  // Where the cover, front matter (ముందుమాట, అంకితం...), the story and its chapters begin.
+  // Shown as a guess; each click is saved at once and used the next time the book is made.
+  const b = state.book;
+  const bg = document.createElement("div"); bg.className = "modal-bg";
+  document.body.appendChild(bg);
+  const close = () => bg.remove();
+  bg.onkeydown = e => { if (e.key === "Escape") close(); };
+  const draw = r => {
+    const st = r.structure, guess = !st.confirmed && !st.sure.body_start;
+    bg.innerHTML = `<div class="modal wide"><h3>Parts of the book</h3>
+      <p class="small">${st.confirmed ? "Your choices." : guess ? "A guess: no heading shows where the story starts. Check the first pages." :
+        "Found from the headings. Check it once."} Front matter gets roman page numbers, the story starts at page 1 after the contents, and each chapter starts a new page.</p>
+      <div class="structlist">${r.rows.map(x => `<div class="srow ${x.role}${x.start ? " start" : ""}">
+        <b class="pg">${x.page}</b><span class="role">${x.start ? "Story starts" : ROLE_NAMES[x.role]}${x.chapter && !x.start ? " · chapter" : ""}</span>
+        <span class="grow small">${x.headings.length ? `<b>${esc(x.headings[0])}</b> · ` : ""}${esc(x.first)}</span>
+        ${x.role !== "cover" ? `<button class="ghost small" data-start="${x.page}" ${x.start ? "disabled" : ""}>Story starts here</button>
+        <button class="ghost small" data-ch="${x.page}" data-on="${x.chapter ? 0 : 1}">${x.chapter ? "Not a chapter" : "Chapter here"}</button>` : ""}
+      </div>`).join("")}</div>
+      <p class="tiny muted">${st.chapters.length} chapter${st.chapters.length === 1 ? "" : "s"}: ${st.chapters.slice(0, 8).map(c => esc(c.title || "page " + c.page)).join(" · ")}${st.chapters.length > 8 ? " …" : ""}</p>
+      <div class="actions"><span class="grow"></span><button class="primary" id="stOk">Done</button></div></div>`;
+    $("#stOk", bg).onclick = async () => { if (!st.confirmed) await api("set_structure", b.id, { confirmed: true }); close(); };
+    $$("[data-start]", bg).forEach(el => el.onclick = async () => draw(await api("set_structure", b.id, { body_start: +el.dataset.start })));
+    $$("[data-ch]", bg).forEach(el => el.onclick = async () => draw(await api("set_structure", b.id, { chapter: +el.dataset.ch, on: el.dataset.on === "1" })));
+  };
+  try { draw(await api("structure", b.id)); } catch (e) { close(); toast(e.message); }
+}
+
+async function finalDialog() {
+  // Publish final copy: keep the original PDF, the DocBook master (book.xml), pictures and the
+  // zipped work data; remove what can be made again. Shows exactly what goes, with sizes.
+  const b = state.book;
+  let P;
+  try { P = await api("final_plan", b.id); } catch (e) { return toast(e.message); }
+  const mb = x => (x / 1048576 >= 1 ? (x / 1048576).toFixed(0) + " MB" : Math.max(1, Math.round(x / 1024)) + " KB");
+  const gone = Object.values(P.remove).reduce((a, x) => a + x, 0);
+  const bg = document.createElement("div"); bg.className = "modal-bg";
+  bg.innerHTML = `<div class="modal"><h3>Publish final copy</h3>
+    <p class="small">Keeps the original PDF, <b>book.xml</b> (the master copy every format is made from), the pictures, and the OCR and review data zipped (about 5 MB), so a mistake found later can still be fixed without reading the book again.</p>
+    <p class="small"><b>Removes</b> (${mb(gone)}): ${Object.entries(P.remove).map(([k, v]) => `${esc(k)} ${mb(v)}`).join(", ")}.</p>
+    <p class="tiny muted">Page scans come back from the PDF if you reopen the book. PDF, EPUB and Word are made again from book.xml with "Make files". Files you added yourself are not touched.</p>
+    <div class="actions"><span class="grow"></span><button id="fnNo">Cancel</button><button class="primary" id="fnGo">Publish final copy</button></div></div>`;
+  document.body.appendChild(bg);
+  const close = () => bg.remove();
+  bg.onkeydown = e => { if (e.key === "Escape") close(); };
+  $("#fnNo", bg).onclick = close;
+  $("#fnGo", bg).onclick = async () => {
+    close();
+    try { await api("start_job", b.id, "final", {}); state.job = await api("job_status"); renderBook(); poll(); } catch (e) { toast(e.message); }
+  };
+}
+
 async function skipReviewDialog(page) {
   const b = state.book;
   const low = b.flags_open - b.high_open;
@@ -1467,4 +1593,374 @@ async function skipReviewDialog(page) {
     after(`Skipped ${r.skipped} words`);
   };
   $("#skGo", bg).focus();
+}
+
+/* ================= studio: status strip, telemetry, finished book, home ================= */
+function bookStages(b, live = {}) {
+  const run = k => isRunning(k);
+  const done = live.done ?? b.ocr_done, pages = b.pages || 0;
+  const decided = b.flags_total - b.flags_open;
+  const st = (frac, kind, wait = false) => run(kind) ? "active" : frac >= 1 ? "done" : wait ? "wait" : frac > 0 ? "wait" : "todo";
+  return [
+    { k: "ocr", l: "Read", frac: pages ? done / pages : 0, s: st(pages ? done / pages : 0, "ocr"), v: pages ? `${done}/${pages}` : "–" },
+    { k: "autofix", l: "Clean", frac: b.cleaned ? 1 : 0, s: st(b.cleaned ? 1 : 0, "autofix"), v: b.cleaned ? `${(b.autofix_log || []).length} fixes` : "–" },
+    { k: "flag", l: "Check", frac: b.flagged ? 1 : 0, s: st(b.flagged ? 1 : 0, "flag"), v: b.flagged ? `${fmt(b.flags_total)} found` : "–" },
+    { k: "review", l: "Review", frac: b.flagged ? (b.flags_total ? decided / b.flags_total : 1) : 0,
+      s: !b.flagged ? "todo" : b.flags_open ? "wait" : "done", v: b.flagged ? (b.flags_open ? `${fmt(b.flags_open)} left` : "done") : "–" },
+    { k: "publish", l: "Publish", frac: b.pdf || b.epub || b.docx ? 1 : 0, s: st(b.pdf || b.epub || b.docx ? 1 : 0, "publish") || (run("finish") ? "active" : ""), v: b.pdf || b.epub ? "made" : "–" },
+  ];
+}
+
+function stripHtml(over = {}) {
+  const b = state.book, s = state.stats || {};
+  const done = over.done ?? b.ocr_done, avg = over.avg || s.avg_seconds || 0;
+  const busy = isRunning(), reading = isRunning("ocr");
+  const left = b.pages - done;
+  const eta = avg && left > 0 ? clock(left * avg) : null;
+  const kindName = { ocr: "Reading", autofix: "Cleaning", flag: "Checking", finish: "Finishing", publish: "Publishing" };
+  const pill = reading
+    ? `${ic("live")} ${done}/${b.pages} pages <small>${avg ? `${Math.round(avg)} s/page` : "measuring…"}</small>`
+    : busy ? `${ic("live")} ${kindName[state.job.kind] || "Working"}… <small>${esc((state.job.message || "").slice(0, 34))}</small>`
+    : `${ic("check")} ${done}/${b.pages} pages <small>${esc(stageLabel(b))}</small>`;
+  return `<div class="card st-card"><div class="hd"><span class="cap">Book status</span><i class="st-dot ${busy ? "busy" : ""}"></i></div>
+      <div class="st-pill ${busy ? "busy" : ""}">${pill}</div>
+      <div class="st-foot"><span class="chipx">Offline · on this computer</span><span class="chipx">${eta ? `ETA ${eta}` : `${fmt(s.words || 0)} words`}</span></div></div>
+    <div class="card flow-card">${flowSvg(b, over)}</div>
+    <div class="card ak-card"><div class="hd"><span class="big" id="akBig" data-v="${over.aksharas ?? s.aksharas ?? 0}" data-to="${over.aksharas ?? s.aksharas ?? 0}">${fmt(over.aksharas ?? s.aksharas ?? 0)}</span><span class="cap">Aksharas read</span></div>
+      ${pageBars(s.page_aksharas || [], b.pages, over.reading || state.live?.shown)}</div>`;
+}
+function bindStrip() {
+  $$("#strip [data-act]").forEach(el => el.onclick = () => act2(el.getAttribute("data-act")));
+  $$("#strip [data-go]").forEach(el => el.onclick = () => { state.tab = el.getAttribute("data-go"); renderBook(); });
+}
+function renderStrip(over = {}) {
+  const el = $("#strip");
+  if (!el || !state.book) return;
+  const html = stripHtml(over);
+  if (html === state.stripHtml) return;          // unchanged: keep the running pulses smooth
+  const big = $("#akBig"), prev = big ? +(big.dataset.v || 0) : 0;
+  el.innerHTML = state.stripHtml = html;
+  bindStrip();
+  const nb = $("#akBig");
+  if (nb && prev) { nb.dataset.v = prev; nb.textContent = fmt(prev); countUp(nb, +nb.dataset.to, 1400); }
+}
+function flowSvg(b, over) {
+  const S = bookStages(b, over);
+  const xs = [52, 150, 248, 346], W = 86, y0 = 39, H = 42, cy = y0 + H / 2;
+  const go = { ocr: "live", autofix: "overview", flag: "overview", review: "" };
+  const node = (st, i) => `<g class="nd ${st.s} ${st.k === "review" && b.flags_open ? "click" : ["ocr"].includes(st.k) ? "click" : ""}"
+      ${st.k === "review" && b.flags_open ? 'data-act="review"' : st.k === "ocr" ? 'data-go="live"' : ""}>
+      <title>${st.l}: ${st.v}</title>
+      <rect x="${xs[i]}" y="${y0}" width="${W}" height="${H}" rx="12"/>
+      <text x="${xs[i] + W / 2}" y="${y0 + 17}" text-anchor="middle">${st.l}</text>
+      <text class="v" x="${xs[i] + W / 2}" y="${y0 + 32}" text-anchor="middle">${st.v}</text></g>`;
+  const outs = [["pdf", "PDF · 6×9 print"], ["epub", "EPUB"], ["docx", "Word .docx"]];
+  const oy = [12, 47, 82], ox = 478, OW = 140, OH = 26;
+  const pub = S[4];
+  const busy = isRunning();
+  const target = S.findIndex(x => x.s === "active") >= 0 ? S.findIndex(x => x.s === "active") : (b.flagged && b.flags_open ? 3 : -1);
+  // a wire carries pulses when work flows through it now: up to the running step, or into Review when it waits for you
+  const pulse = (d, into, dur = 1.6) => {
+    if (!motion() || target < 0 || into > target) return "";
+    const cls = into === target ? (busy ? "hot" : "wait") : "flowing";
+    return [0, dur / 2].map(t => `<circle class="pulse ${cls}" r="2.6"><animateMotion dur="${dur}s" begin="-${t}s" repeatCount="indefinite" path="${d}"/></circle>`).join("");
+  };
+  const wire = (i, a, z) => { const d = `M${a} ${cy} L${z} ${cy}`;
+    return `<path class="wire ${S[i].s === "done" ? "on" : S[i].s === "active" ? "hot" : ""}" d="${d}"/>${pulse(d, i + 1)}`; };
+  return `<svg class="flow" viewBox="0 0 640 120" preserveAspectRatio="xMidYMid meet" aria-label="Steps of this book">
+    <path class="wire ${b.ocr_done ? "on" : isRunning("ocr") ? "hot" : ""}" d="M18 ${cy} C 34 ${cy}, 36 ${cy}, ${xs[0]} ${cy}"/>${pulse(`M18 ${cy} L${xs[0]} ${cy}`, 0, 1)}
+    ${wire(0, xs[0] + W, xs[1])}${wire(1, xs[1] + W, xs[2])}${wire(2, xs[2] + W, xs[3])}
+    ${outs.map(([f], j) => { const d = `M${xs[3] + W} ${cy} C ${xs[3] + W + 34} ${cy}, ${ox - 34} ${oy[j] + OH / 2}, ${ox} ${oy[j] + OH / 2}`;
+      return `<path class="wire ${b[f] ? "on" : pub.s === "active" ? "hot" : ""}" d="${d}"/>${pub.s === "active" ? pulse(d, 4) : ""}`; }).join("")}
+    <circle class="src" cx="16" cy="${cy}" r="5"/><text x="16" y="${cy + 22}" text-anchor="middle" style="fill:var(--ink-3);font:10.5px var(--ui)">Scan</text>
+    ${S.slice(0, 4).map(node).join("")}
+    ${outs.map(([f, l], j) => `<g class="nd ${b[f] ? "done click" : pub.s === "active" ? "active" : ""}" ${b[f] ? `data-act="open:book.${f}"` : ""}>
+      <title>${b[f] ? `Open the ${l} file` : `${l}: not made yet`}</title>
+      <rect x="${ox}" y="${oy[j]}" width="${OW}" height="${OH}" rx="9"/>
+      <text x="${ox + OW / 2}" y="${oy[j] + 17}" text-anchor="middle">${l}</text></g>`).join("")}
+  </svg>`;
+}
+function pageBars(vals, pages, cur) {
+  const N = Math.max(vals.length, pages || 0);
+  if (!N) return `<div class="pbars"></div>`;
+  const B = Math.min(N, 44), per = N / B;
+  const sorted = vals.filter(v => v > 0).sort((a, b) => a - b), med = sorted[Math.floor(sorted.length / 2)] || 1;
+  const max = Math.max(1, ...vals);
+  const bars = [];
+  for (let i = 0; i < B; i++) {
+    const a = Math.floor(i * per), z = Math.max(a + 1, Math.floor((i + 1) * per));
+    const chunk = vals.slice(a, z);
+    const p1 = a + 1, p2 = z;
+    if (!chunk.length) { bars.push(`<i class="empty" style="height:6px" title="${per > 1 ? `pages ${p1}–${p2}` : `page ${p1}`}: not read yet"></i>`); continue; }
+    const v = chunk.reduce((x, y) => x + y, 0) / chunk.length;
+    const cls = !v ? "none" : v < .35 * med ? "low" : "";
+    const isCur = cur && cur >= p1 && cur <= p2;
+    bars.push(`<i class="${cls} ${isCur ? "cur" : ""}" style="height:${Math.max(6, 100 * v / max)}%" title="${per > 1 ? `pages ${p1}–${p2}` : `page ${p1}`}: ${Math.round(v)} aksharas${cls === "low" ? " (little text: a picture, title or blank page?)" : ""}"></i>`);
+  }
+  return `<div class="pbars">${bars.join("")}</div>`;
+}
+
+function lanesHtml(b, live = {}) {
+  const S = bookStages(b, live);
+  const cur = S.findIndex(x => x.s === "active" || x.s === "wait");
+  return S.map((x, i) => `<div class="lane ${i === cur ? "on" : ""} ${x.s === "wait" && x.k === "review" ? "wait" : ""}">
+      <span>${x.l}</span><div class="tr"><i style="width:${Math.round(100 * Math.min(1, x.frac))}%"></i></div><span class="n">${x.v}</span></div>`).join("");
+}
+function ringSvg(pct, label, id = "") {
+  const C = 351.9;
+  return `<div class="dring"><svg viewBox="0 0 132 132"><circle class="bgc" cx="66" cy="66" r="62"/>
+      <circle class="full" cx="66" cy="66" r="56" stroke="var(--paper-3)"/>
+      <circle class="full" ${id ? `id="${id}"` : ""} cx="66" cy="66" r="56" stroke="var(--accent)" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct / 100)}"/></svg>
+    <div class="c"><div><b ${id ? 'id="ringPct"' : ""}>${Math.round(pct)}%</b><span>${label}</span></div></div></div>`;
+}
+function speedChart(timing, pages) {
+  const t = (timing || []).slice(-70);
+  const ocr = t.filter(x => !x.source).map(x => x.seconds).sort((a, b) => a - b);
+  const med = ocr.length ? ocr[Math.floor(ocr.length / 2)] : 0;
+  const hd = `<div class="hd"><b>${med ? (med < 10 ? med.toFixed(1) : Math.round(med)) + "s" : "–"}</b><span class="cap">Seconds per page</span></div>`;
+  if (t.length < 2) return hd + `<div class="none">Each page's reading time shows here once reading starts.</div>`;
+  const W = 300, H = 80, max = Math.max(...t.map(x => x.seconds)) * 1.08 || 1, bw = W / t.length;
+  const bars = t.map((x, i) => {
+    const h = Math.max(2, (H - 12) * x.seconds / max);
+    const cls = x.source ? "typed" : med && x.seconds > 1.5 * med ? "slow" : "";
+    return `<rect class="bar ${cls}" x="${(i * bw + bw * .15).toFixed(1)}" y="${(H - 12 - h).toFixed(1)}" width="${Math.max(1, bw * .7).toFixed(1)}" height="${h.toFixed(1)}" rx="1"><title>page ${x.page}: ${dur(x.seconds)}${x.source ? " (typed text, no OCR)" : ""}</title></rect>`;
+  }).join("");
+  const my = H - 12 - (H - 12) * med / max;
+  const left = pages ? Math.max(0, pages - (timing || []).length) : 0;
+  return hd + `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${bars}
+      ${med ? `<line class="med" x1="0" x2="${W}" y1="${my}" y2="${my}"/>` : ""}
+      <text class="axis" x="0" y="${H - 1}">p.${t[0].page}</text><text class="axis" x="${W}" y="${H - 1}" text-anchor="end">p.${t[t.length - 1].page}</text></svg>
+    <div class="tiny muted">${med ? `median ${dur(med)} · ≈ ${(med * 250 / 3600).toFixed(1)} h for a 250-page book${left ? ` · ${left} pages left` : ""}` : ""}</div>`;
+}
+function teleCap(b) {
+  if (isRunning()) return [`${({ ocr: "Reading", autofix: "Cleaning", flag: "Checking", finish: "Finishing", publish: "Publishing" })[state.job.kind] || "Working"}`, ""];
+  if (b.ocr_done < b.pages) return [b.ocr_done ? `Paused · ${b.pages - b.ocr_done} pages left` : "Not read yet", ""];
+  if (b.flagged && b.flags_open) return [`Review · ${fmt(b.flags_open)} words left`, ""];
+  if (b.pdf || b.epub) return ["Complete · ready to open", "ok"];
+  return ["Next: " + nextStep(b)[1].toLowerCase(), ""];
+}
+function renderTele() {
+  const el = $("#tele"), b = state.book, s = state.stats || {};
+  if (!el || !b) return;
+  const total = (b.timing || []).reduce((a, t) => a + (t.seconds || 0), 0);
+  const [cap, cls] = teleCap(b);
+  const decided = b.flags_total - b.flags_open;
+  const html = `<div class="card tl-card"><div class="tl-clock"><b title="Total reading time">${clock(total)}</b><span class="cap ${cls}">${esc(cap)}</span></div>
+      <div class="lanes">${lanesHtml(b)}</div></div>
+    <div class="card tl-card ring-card">${ringSvg(progressPct(b), "done")}
+      <div class="kv"><div><b>${b.ocr_done}/${b.pages}</b><span>pages read</span></div><div><b>${s.avg_seconds ? dur(s.avg_seconds) : "–"}</b><span>per page</span></div>
+        <div class="acc"><b>${b.flagged ? `${decided}/${b.flags_total}` : "–"}</b><span>words reviewed</span></div><div><b>${fmt((b.autofix_log || []).length)}</b><span>auto-clean fixes</span></div></div></div>
+    <div class="card tl-card spd">${speedChart(b.timing, b.pages)}</div>`;
+  if (el.dataset.html === html) return;
+  const first = !el.dataset.html;
+  el.innerHTML = el.dataset.html = html;
+  if (first) sweepIn(el);
+}
+function sweepIn(root) {
+  // ring and lane bars grow from zero, numbers count up: once, when the view opens
+  if (!motion()) return;
+  $$(".dring .full[stroke-dasharray]", root).forEach(c => { const to = c.getAttribute("stroke-dashoffset"); c.style.transition = "none";
+    c.style.strokeDashoffset = 351.9; requestAnimationFrame(() => requestAnimationFrame(() => { c.style.transition = ""; c.style.strokeDashoffset = to; })); });
+  $$(".lane .tr i, .pbars i", root).forEach(i => { const w = i.style.width, h = i.style.height;
+    if (w) { i.style.width = "0"; requestAnimationFrame(() => requestAnimationFrame(() => { i.style.width = w; })); }
+    if (h) { i.style.height = "0"; requestAnimationFrame(() => requestAnimationFrame(() => { i.style.height = h; })); } });
+  $$(".dring .c b, .kv b, .dh-stats b, .ak-card .big", root).forEach(n => {
+    const m = n.textContent.trim().match(/^(\d+)(\/\d+|%)?$/);
+    if (!m || +m[1] < 2) return;
+    const to = +m[1], rest = m[2] || "", t0 = performance.now();
+    const step = t => { const k = Math.min(1, (t - t0) / 1000), e = 1 - Math.pow(1 - k, 3);
+      n.textContent = Math.round(to * e) + rest; if (k < 1) requestAnimationFrame(step); };
+    n.textContent = "0" + rest; requestAnimationFrame(step);
+  });
+}
+function liveTeleHtml() {
+  return `<div class="card tl-card"><div class="tl-clock"><b id="nowClock">0:00</b><span class="cap" id="nowCap"></span></div>
+      <div class="lanes" id="lvLanes">${lanesHtml(state.book)}</div><div id="now"></div></div>
+    <div class="card tl-card ring-card">${ringSvg(0, "of the book", "ringArc")}
+      <div class="kv"><div><b id="lsPages">0</b><span>pages read</span></div><div><b id="lsSpeed">–</b><span>per page (recent)</span></div>
+        <div><b id="lsEta">–</b><span>left for the book</span></div><div class="acc"><b id="lsAks">0</b><span>aksharas read</span></div></div></div>
+    <div class="card tl-card spd" id="lvSpeed">${speedChart(state.book.timing, state.book.pages)}</div>`;
+}
+
+function doneHeroHtml(b, s) {
+  const decided = b.flags_total - b.flags_open;
+  const fixes = (b.autofix_log || []).length;
+  const avg = s.avg_seconds;
+  const rows = [
+    ["Read the scans", `${b.ocr_done} of ${b.pages} pages${avg ? ` · ${dur(avg)} a page` : ""}`, `${b.pages}p`, "var(--teal)"],
+    ["Auto-clean", `${fixes} changes logged: page numbers, headers, stamps, broken lines`, `${fixes} fixed`, "var(--saffron)"],
+    ["Dictionary check", `${fmt(b.flags_total)} words flagged of ${fmt(s.words)}`, s.flag_rate ? `${(s.flag_rate * 100).toFixed(1)}%` : "–", "var(--blue)"],
+    ["Review", b.flags_open ? `${decided} decided · ${b.flags_open} still open` : `all ${b.flags_total} flagged words decided`, b.flags_open ? `${b.flags_open} open` : "done", b.flags_open ? "var(--accent)" : "var(--teal)"],
+    ["Typeset & publish", "6×9 PDF in Mandali, EPUB, Word, Markdown, text, with the old-words glossary", `${FORMATS.filter(([f]) => b[f]).length} files`, "var(--warn)"],
+  ];
+  const big = [["pdf", "PDF", "Open the print PDF", "6×9 book, Mandali, with glossary", ""], ["docx", "DOCX", "Open Word .docx", "editable Telugu document", "word"]].filter(([f]) => b[f]);
+  const small = FORMATS.filter(([f]) => b[f] && !["pdf", "docx"].includes(f));
+  return `<div class="done-hero">
+    <div class="dh-top"><div class="dh-check">${ic("check")}</div>
+      <div class="grow"><h3 class="ui">${b.flags_open ? "Files made" : "Book finished"} <span class="tagok">Unicode text ready</span></h3>
+        <p>${b.flags_open ? `Files made · ${b.flags_open} words still unreviewed: remake after review for the cleanest text` : "Digitised, reviewed and typeset. The book is ready to read, print or share."}</p></div>
+      <div class="row"><button data-go="compare">Read &amp; compare</button>${b.flags_open ? `<button data-act="review">Review · ${b.flags_open}</button>` : ""}<button data-act="report">Quality report</button><button class="primary" data-act="add">${ic("plus")} Add another book</button></div></div>
+    <div class="dh-stats">
+      <div class="card"><span class="cap">Pages digitised</span><b>${b.ocr_done}</b><span>${avg ? `${dur(avg)} a page` : "&nbsp;"}</span></div>
+      <div class="card"><span class="cap">Words</span><b>${fmt(s.words)}</b><span>${fmt(s.aksharas)} aksharas · ${fmt(s.unique)} different</span></div>
+      <div class="card warm"><span class="cap">Auto-clean fixes</span><b>${fixes}</b><span>every one logged</span></div>
+      <div class="card cool"><span class="cap">Words reviewed</span><b>${decided}/${b.flags_total}</b><span>flagged words you decided</span></div></div>
+    <div class="dh-grid">
+      <div class="card"><span class="cap">Stage by stage</span><div class="stage-list">${rows.map(([t, d, e, c]) =>
+        `<div class="stage-row" style="--c:${c}"><i></i><div><b>${t}</b><span>${esc(d)}</span></div><em>${esc(e)}</em></div>`).join("")}</div></div>
+      <div class="card"><span class="cap">Your book files</span>
+        <div class="big-files">${big.map(([f, badge, t, d, cls]) => `<button class="bigfile ${cls}" data-act="open:book.${f}"><span class="badge">${badge}</span><div><b>${t}</b><span>${d}</span></div>${ic("next")}</button>`).join("")}</div>
+        <div class="smallfiles">${small.map(([f, l, d]) => `<button class="file-chip" data-act="open:book.${f}" title="Open the ${l} file"><b>${l}</b><span>${d}</span></button>`).join("")}</div>
+        <div class="folder-row" data-act="open:" title="Show the book's folder"><div class="grow" style="min-width:0"><span class="cap">Book folder</span><br><code>${esc(b.folder || "")}</code></div><span class="go">Open folder ↗</span></div>
+        <div class="dh-actions"><button class="warmbtn" data-act="add">← Add another book</button><button data-go="compare">Read &amp; compare scans →</button></div></div>
+    </div></div>`;
+}
+
+function renderHome() {
+  const letters = ["అ", "క", "ఞ", "ఱ", "శ్రీ", "తె", "గ్ర", "ళ", "ఙ", "ఔ"];
+  $("#main").innerHTML = `<div class="home view-enter">
+    ${letters.map((l, i) => `<span class="floaty" style="left:${8 + (i * 37) % 62}%;top:${12 + (i * 53) % 70}%;animation-delay:${-i * 1.3}s">${l}</span>`).join("")}
+    <div><h2>పాత పుస్తకం, కొత్త ఊపిరి</h2><div class="sub">Scanned Telugu books, read and typeset again. On this computer, offline.</div>
+      <div class="target" id="homeAdd" role="button" tabindex="0"><div><div class="te">PDF ఎంచుకోండి</div><b>Add a scanned book</b><span>a PDF of page scans</span></div></div></div>
+    <div class="stack card"><h5 class="cap">What runs here</h5>
+      <div class="stack-row" style="--c:var(--teal)"><i></i><div><b>IndicOCR</b><span>reads the Telugu on each page</span></div></div>
+      <div class="stack-row" style="--c:var(--saffron)"><i></i><div><b>Auto-clean</b><span>headers, page numbers, broken lines</span></div></div>
+      <div class="stack-row" style="--c:var(--blue)"><i></i><div><b>Telugu dictionaries</b><span>C.P. Brown, Janapada, Wiktionary</span></div></div>
+      <div class="stack-row" style="--c:var(--accent)"><i></i><div><b>Typesetting</b><span>6×9 PDF, EPUB, Word, text</span></div></div>
+      <p class="tiny muted" style="margin:8px 2px 0">Nothing is uploaded. No account, no internet needed.</p></div>
+  </div>`;
+  $("#homeAdd").onclick = () => addBookDialog();
+  $("#homeAdd").onkeydown = e => { if (e.key === "Enter" || e.key === " ") addBookDialog(); };
+}
+
+function textTools(paperSwitch = true) {
+  const dark = paperSwitch && document.documentElement.dataset.theme !== "paper";
+  return `<div class="seg" title="Text size"><button data-ts="-1">A−</button><button data-ts="1">A+</button></div>
+    ${dark ? `<div class="seg" title="Text panel colours"><button data-tp="0" class="${prefs.text_paper ? "" : "on"}">Dark</button><button data-tp="1" class="${prefs.text_paper ? "on" : ""}">Paper</button></div>` : ""}`;
+}
+function bindTextTools(root = document) {
+  $$("[data-ts]", root).forEach(el => el.onclick = () => {
+    prefs.text_size = Math.max(13, Math.min(28, (prefs.text_size || 17) + 2 * +el.dataset.ts));
+    applyPrefs(); api("set_pref", "text_size", prefs.text_size).catch(() => {});
+  });
+  $$("[data-tp]", root).forEach(el => el.onclick = () => {
+    prefs.text_paper = el.dataset.tp === "1";
+    $$("[data-tp]", root).forEach(x => x.classList.toggle("on", x === el));
+    $("#lvCol")?.classList.toggle("paper", prefs.text_paper);
+    api("set_pref", "text_paper", prefs.text_paper).catch(() => {});
+  });
+}
+
+async function showGlossary(p) {
+  const el = $("#lvGloss");
+  if (!el) return;
+  const S = state.live;
+  clearInterval(S.glossTimer);
+  let G = [];
+  try { G = await api("page_glossary", state.current, p); } catch { /* older backend */ }
+  if (!$("#lvGloss") || S.shown !== p) return;
+  if (!G.length) { el.innerHTML = `<span class="tag">పాత పదకోశం</span><span class="gm tiny">No old words with a dictionary meaning on this page.</span>`; return; }
+  let i = 0;
+  const show = () => {
+    const g = G[i];
+    el.innerHTML = `<span class="tag" title="Old words on this page, with their meaning (C.P. Brown, Janapada). They also go into the book's glossary.">పాత పదకోశం</span>
+      <span class="gfade"><span class="gw">${esc(g.word)}${g.headword !== g.word ? ` <span class="tiny muted">(${esc(g.headword)})</span>` : ""}</span>
+      <span class="gm" title="${esc(g.meaning)}">— ${esc(g.meaning)}</span><span class="gs">${esc(g.source)}</span></span>
+      <button class="ghost" data-g="-1" aria-label="Previous word">${ic("prev")}</button><span class="gn">${i + 1}/${G.length}</span><button class="ghost" data-g="1" aria-label="Next word">${ic("next")}</button>`;
+    $$("[data-g]", el).forEach(x => x.onclick = () => { clearInterval(S.glossTimer); i = (i + +x.dataset.g + G.length) % G.length; show(); });
+  };
+  show();
+  if (motion() && G.length > 1) S.glossTimer = setInterval(() => { if (!$("#lvGloss") || S.shown !== p) return clearInterval(S.glossTimer); i = (i + 1) % G.length; show(); }, 7000);
+}
+
+function flyLetters(text) {
+  // a page was just read: some of its aksharas lift off the scan and land in the text
+  const img = $("#lvScan img"), dst = $("#lvText");
+  if (!img || !dst || !text) return;
+  const a = img.getBoundingClientRect(), z = dst.getBoundingClientRect();
+  const seg = typeof Intl.Segmenter === "function" ? [...new Intl.Segmenter("te", { granularity: "grapheme" }).segment(text)].map(x => x.segment) : [...text];
+  const te = seg.filter(c => /[\u0C05-\u0C39]/.test(c));
+  if (!te.length) return;
+  const n = Math.min(22, te.length);
+  for (let i = 0; i < n; i++) {
+    const ch = te[Math.floor(Math.random() * te.length)];
+    const el = document.createElement("span");
+    el.className = "flyer"; el.textContent = ch;
+    const x0 = a.left + a.width * (.1 + .8 * Math.random()), y0 = a.top + a.height * (.1 + .8 * Math.random());
+    const x1 = z.left + 40 + (z.width - 80) * Math.random(), y1 = z.top + 30 + Math.min(260, z.height - 60) * Math.random();
+    const mx = (x0 + x1) / 2, my = Math.min(y0, y1) - 60 - 60 * Math.random();
+    el.style.left = x0 + "px"; el.style.top = y0 + "px";
+    document.body.appendChild(el);
+    el.animate([
+      { transform: "translate(-50%,-50%) scale(.5)", opacity: 0 },
+      { transform: `translate(calc(-50% + ${mx - x0}px), calc(-50% + ${my - y0}px)) scale(1.5)`, opacity: 1, offset: .45 },
+      { transform: `translate(calc(-50% + ${x1 - x0}px), calc(-50% + ${y1 - y0}px)) scale(.8)`, opacity: 0 },
+    ], { duration: 1300 + 400 * Math.random(), delay: i * 70, easing: "cubic-bezier(.3,.6,.3,1)", fill: "both" }).onfinish = () => el.remove();
+  }
+}
+
+/* ---------- scan zoom: fit width (default), whole page, or zoomed in; drag or scroll to move ---------- */
+function zoomTools() {
+  return `<div class="seg zoom" title="Scan size. Ctrl + mouse wheel zooms, drag to move."><button data-z="page" title="Show the whole page">Page</button><button data-z="width" title="Fit the page width">Width</button>
+    <button data-z="-" title="Smaller" aria-label="Smaller">−</button><b class="zl"></b><button data-z="+" title="Larger" aria-label="Larger">+</button></div>`;
+}
+function zoomState() { return state.zoom || (state.zoom = { mode: prefs.scan_fit === "page" ? "page" : "width", z: 1 }); }
+function setZoom(mode, z) {
+  const Z = zoomState();
+  if (mode) { Z.mode = mode; Z.z = 1; api("set_pref", "scan_fit", mode).catch(() => {}); }
+  if (z) Z.z = Math.max(.5, Math.min(4, z));
+  $$(".zoomable").forEach(fitScan);
+}
+function fitScan(el) {
+  const sv = $(".sv", el), img = sv && $("img", sv), Z = zoomState();
+  $$(".seg.zoom", el.parentElement).forEach(t => {
+    $$("[data-z]", t).forEach(b => b.classList.toggle("on", b.dataset.z === Z.mode && Z.z === 1));
+    $(".zl", t).textContent = Math.round(Z.z * 100) + "%";
+  });
+  if (!img) return;
+  const go = () => {
+    const cw = el.clientWidth - 24, ch = el.clientHeight - 24;
+    const r = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : .7;
+    const w = (Z.mode === "page" ? Math.min(cw, ch * r) : cw) * Z.z;
+    sv.style.width = Math.max(120, Math.round(w)) + "px";
+    el.classList.toggle("pannable", el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2);
+  };
+  if (img.complete && img.naturalWidth) go(); else img.addEventListener("load", go, { once: true });
+}
+function initZoomable(el) {
+  if (!el) return;
+  new ResizeObserver(() => fitScan(el)).observe(el);
+  new MutationObserver(() => fitScan(el)).observe(el, { childList: true });
+  $$(".seg.zoom [data-z]", el.parentElement).forEach(b => b.onclick = () => {
+    const z = b.dataset.z, Z = zoomState();
+    if (z === "+" || z === "-") {
+      const cx = (el.scrollLeft + el.clientWidth / 2) / el.scrollWidth, cy = (el.scrollTop + el.clientHeight / 2) / el.scrollHeight;
+      setZoom(null, Z.z * (z === "+" ? 1.25 : .8));
+      el.scrollLeft = cx * el.scrollWidth - el.clientWidth / 2; el.scrollTop = cy * el.scrollHeight - el.clientHeight / 2;
+    } else setZoom(z);
+  });
+  el.addEventListener("wheel", e => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const r = el.getBoundingClientRect(), Z = zoomState();
+    const px = (el.scrollLeft + e.clientX - r.left) / el.scrollWidth, py = (el.scrollTop + e.clientY - r.top) / el.scrollHeight;
+    setZoom(null, Z.z * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
+    el.scrollLeft = px * el.scrollWidth - (e.clientX - r.left); el.scrollTop = py * el.scrollHeight - (e.clientY - r.top);
+  }, { passive: false });
+  // drag to move a zoomed scan; a click without movement still reaches the paragraph boxes
+  let drag = null;
+  el.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || !el.classList.contains("pannable")) return;
+    drag = { x: e.clientX, y: e.clientY, l: el.scrollLeft, t: el.scrollTop, moved: false };
+  });
+  el.addEventListener("pointermove", e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!drag.moved) { drag.moved = true; el.setPointerCapture(e.pointerId); el.classList.add("dragging"); }
+    el.scrollLeft = drag.l - dx; el.scrollTop = drag.t - dy;
+  });
+  const end = e => { if (drag?.moved) { el.classList.remove("dragging"); el.addEventListener("click", ev => ev.stopPropagation(), { capture: true, once: true }); } drag = null; };
+  el.addEventListener("pointerup", end); el.addEventListener("pointercancel", () => { drag = null; el.classList.remove("dragging"); });
+  fitScan(el);
 }

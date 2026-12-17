@@ -252,3 +252,33 @@ def test_queue_left_running_by_a_closed_app_shows_as_stopped(api):  # noqa: F811
         {"running": True, "items": [{"book": "x", "pages": "", "state": "reading"}]}), encoding="utf-8")
     q = api.queue_list()
     assert q["running"] is False and q["items"][0]["state"] == "stopped"
+
+
+def test_status_strip_and_page_glossary(api, tmp_path):
+    """Per-page akshara counts for the status strip; old words of one page with their meaning."""
+    from punarnava import telugu
+    from punarnava.dictionary import meanings_root
+    b = _ready_book(api, tmp_path)
+    d = api._book(b)
+    files = sorted((d / "clean").glob("p*.md"))
+    aks = api.stats(b)["page_aksharas"]
+    assert len(aks) == len(files)
+    assert aks[0] == sum(len(telugu.graphemes(w)) for w in telugu.words(files[0].read_text(encoding="utf-8")))
+    assert api.live(b)["page_aksharas"] == aks
+    word = max(telugu.words(files[0].read_text(encoding="utf-8")), key=lambda w: len(telugu.graphemes(w)))
+    (meanings_root() / "brown.tsv").write_text(f"{word}\tA test meaning.\n", encoding="utf-8")
+    g = api.page_glossary(b, 1)
+    assert [e["meaning"] for e in g if e["headword"] == telugu.key(word)] == ["A test meaning."]
+    assert api.page_glossary(b, 99) == []
+
+
+def test_replace_everywhere_typed_word(api, tmp_path):
+    b = _ready_book(api, tmp_path)
+    d = api._book(b)
+    text = lambda: "".join(p.read_text(encoding="utf-8") for p in sorted((d / "clean").glob("p*.md")))
+    n = text().count("ఆగలేదు")
+    assert n >= 2
+    assert api.replace_everywhere(b, "ఆగలేదు", "ఆగిపోలేదు")["count"] == n
+    assert "ఆగలేదు" not in text() and text().count("ఆగిపోలేదు") == n
+    with pytest.raises(ValueError):
+        api.replace_everywhere(b, "ఆగిపోలేదు", "  ")

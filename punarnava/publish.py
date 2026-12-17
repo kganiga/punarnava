@@ -15,6 +15,7 @@ from pathlib import Path
 
 import regex
 
+from . import footnotes
 from .figures import figure_path, is_figure_line
 
 PKG = Path(__file__).resolve().parent.parent
@@ -119,15 +120,35 @@ def _inline_plain(s: str) -> str:
     return re.sub(r"\*\*(.+?)\*\*|\*(.+?)\*", lambda m: m.group(1) or m.group(2), s)
 
 
+def _with_notes(text: str, notes: dict, esc, wrap) -> str:
+    """Body text with each [^id] replaced by wrap(escaped note) and the rest escaped by esc."""
+    out, last = [], 0
+    for m in footnotes.REF.finditer(text):
+        out.append(esc(text[last:m.start()]))
+        if m.group(1) in notes:
+            out.append(wrap(esc(notes[m.group(1)])))
+        last = m.end()
+    out.append(esc(text[last:]))
+    return "".join(out)
+
+
 # ---------- plain text / markdown ----------
 
 def to_text(md: str) -> str:
     meta, blocks = _split_md(md)
     out = [meta.get("title", "")] + ([meta["author"]] if meta.get("author") else []) + [""]
     in_glossary = False                  # **bold** / *italic* are markup only in the glossary
+    numbers = {}                         # footnote id -> [n], in order of first mark
     for b in blocks:
-        if b.startswith("<!-- page "):
+        for m in footnotes.REF.finditer(b):
+            numbers.setdefault(m.group(1), len(numbers) + 1)
+    for b in blocks:
+        if b.startswith("<!--"):
             continue
+        if (d := footnotes.DEF.match(b)):
+            out.append(f"    [{numbers.get(d.group(1), '*')}] {d.group(2).strip()}")
+            continue
+        b = footnotes.REF.sub(lambda m: f"[{numbers[m.group(1)]}]", b)
         if b == f"# {GLOSSARY_TITLE}":
             in_glossary = True
         if b.startswith("::: verse"):
@@ -162,7 +183,7 @@ def to_epub(md_path: Path, out: Path) -> Path:
         subprocess.run([
             pandoc, str(md_path), "-o", str(out), "--resource-path", str(md_path.parent),
             "--css", str(css), "--epub-embed-font", str(FONT_FILE),
-            "--split-level=1", "--toc",
+            "--split-level=2", "--toc", "--toc-depth=2",   # a file per chapter (## too): readers stay fast
         ], check=True, creationflags=NO_WINDOW, cwd=str(md_path.parent))   # cover-image is relative
     finally:
         css.unlink(missing_ok=True)
@@ -240,6 +261,14 @@ def _tex_escape(s: str) -> str:
     return "".join(_TEX_SPECIAL.get(c, c) for c in s)
 
 
+# Book parts, marked by structure.mark: front matter in roman page numbers, the story from page 1
+# after the table of contents, end matter. A chapter marked without a heading starts a new page.
+MAIN = "<!-- mainmatter -->"
+MAIN_TEX = "\\clearpage\\tableofcontents\n\\mainmatter\n\\pagestyle{plain}"
+PART_TEX = {"<!-- frontmatter -->": "\\pagestyle{plain}", MAIN: MAIN_TEX,
+            "<!-- chapter -->": "\\clearpage", "<!-- backmatter -->": "\\backmatter"}
+
+
 def to_latex(md: str, page_size: str = DEFAULT_PAGE, glossary=None, page_numbers=None) -> str:
     """LaTeX source for LuaLaTeX. glossary: list of glossary.Entry (printed as an appendix).
 
@@ -283,16 +312,20 @@ def to_latex(md: str, page_size: str = DEFAULT_PAGE, glossary=None, page_numbers
 \begin{{document}}
 \frontmatter\let\cleardoublepage\clearpage
 {cover_tex}\maketitle\thispagestyle{{empty}}
-\mainmatter
-\pagestyle{{plain}}
-"""]
+""" + ("" if MAIN in blocks else MAIN_TEX)]
     # '<!-- page N -->' markers (assemble_with_pages) give each paragraph's (page, paragraph),
     # so a glossary occurrence can be labelled where it is printed.
+    notes = {d.group(1): d.group(2).strip() for b in blocks if (d := footnotes.DEF.match(b))}
     page, para = 0, 0
     for b in blocks:
         if b.startswith("<!-- page "):
             page, para = int(b[10:].split()[0]), 0
             continue
+        if b in PART_TEX:                    # book parts (structure.mark)
+            out.append(PART_TEX[b])
+            continue
+        if footnotes.DEF.match(b):
+            continue          # printed as \footnote where its mark is
         label = labels_for_block.get((page, para), "")
         label = rf"\label{{{label}}}" if label else ""
         para += 1
@@ -308,9 +341,12 @@ def to_latex(md: str, page_size: str = DEFAULT_PAGE, glossary=None, page_numbers
                        r"keepaspectratio]{" + figure_path(b) + r"}\end{center}")
         elif m := regex.match(r"^(#{1,6})\s+(.*)$", b):
             cmd = {1: "chapter*", 2: "section*"}.get(len(m.group(1)), "subsection*")
-            out.append(rf"\{cmd}{{{_tex_escape(m.group(2))}}}" + label)
+            head = _tex_escape(footnotes.REF.sub('', m.group(2)))
+            toc = rf"\addcontentsline{{toc}}{{chapter}}{{{head}}}" if len(m.group(1)) <= 2 else ""
+            out.append(rf"\{cmd}{{{head}}}" + toc + label)
         else:
-            out.append(label + _tex_escape(b.replace("\n", " ")))
+            out.append(label + _with_notes(b.replace("\n", " "), notes, _tex_escape,
+                                           lambda n: r"\footnote{" + n + "}"))
     if glossary:
         out.append(rf"\chapter*{{{GLOSSARY_TITLE}}}")
         out.append(r"{\small\setlength{\parindent}{0pt}\setlength{\parskip}{0.5em}")
@@ -411,8 +447,9 @@ def to_typst(md: str, page_size: str = DEFAULT_PAGE) -> str:
 #pagebreak()
 """]
     inline = _typst_escape               # **bold** / *italic* are markup only in the glossary
+    notes = {d.group(1): d.group(2).strip() for b in blocks if (d := footnotes.DEF.match(b))}
     for b in blocks:
-        if b.startswith("<!-- page "):
+        if b.startswith("<!--") or footnotes.DEF.match(b):
             continue
         if b == f"# {GLOSSARY_TITLE}":
             inline = _typst_inline
@@ -427,9 +464,10 @@ def to_typst(md: str, page_size: str = DEFAULT_PAGE) -> str:
         elif m := regex.match(r"^(#{1,6})\s+(.*)$", b):
             if m.group(2) == GLOSSARY_TITLE:
                 out.append("#pagebreak()")
-            out.append("=" * len(m.group(1)) + " " + inline(m.group(2)))
+            out.append("=" * len(m.group(1)) + " " + inline(footnotes.REF.sub("", m.group(2))))
         else:
-            out.append(inline(b.replace("\n", " ")))
+            out.append(_with_notes(b.replace("\n", " "), notes, inline,
+                                   lambda n: "#footnote[" + n + "]"))
     return "\n\n".join(out) + "\n"
 
 

@@ -12,6 +12,11 @@ Reasons, strongest first:
   unknown_rare   not in any word list (nor a known stem + common ending), rare in the book
   unpaired_quote a paragraph with an opening quotation mark and no closing one, or the reverse
                  (OCR often misses the small opening mark); low priority, never changed by itself
+  ocr_loop       the recognizer got stuck repeating itself here; auto-clean cut the repeats off
+                 (or they are still in the text): the rest of that paragraph was never read, so
+                 compare with the scan or read the page again
+  auto_fixed     auto-clean changed this word from the book's own evidence (booklex): the
+                 suggestion is the word as OCR read it, so undoing is one key
 
 Words that are approved, in a base list, or frequent in this book are trusted.
 Frequent-in-book is what keeps 1900s spellings from flooding the review queue.
@@ -21,7 +26,7 @@ from dataclasses import asdict, dataclass
 
 import regex
 
-from . import telugu
+from . import loops, telugu
 from .lexicon import Lexicon
 
 FREQUENT = 3        # a word seen this often in one book is probably read correctly
@@ -29,7 +34,7 @@ RARE = 2            # a word seen at most this often is suspicious if unknown
 CONTEXT = 30        # characters of context on each side
 
 
-HIGH = {"known_error", "bad_start", "mixed_script", "near_frequent", "junk_char", "other_script"}
+HIGH = {"ocr_loop", "auto_fixed", "known_error", "bad_start", "mixed_script", "near_frequent", "junk_char", "other_script"}
 # Other Indic scripts (Devanagari .. Malayalam, minus Telugu): stylised titles are sometimes
 # read as Kannada etc. Such words have no Telugu letter, so without this they were never shown.
 OTHER_INDIC = regex.compile(r"[ऀ-௿ಀ-ൿ]")
@@ -83,12 +88,16 @@ def _repair(candidate: str, lex: Lexicon, counts: Counter, frequent: list[str]) 
     return _near(candidate, frequent)
 
 
-def flag_book(pages: list[list[str]], lex: Lexicon, dic=None, common=None) -> list[Flag]:
+def flag_book(pages: list[list[str]], lex: Lexicon, dic=None, common=None, fixed=None,
+              cut=None) -> list[Flag]:
     """dic (optional punarnava.dictionary.Dictionary) adds dictionary-based suggestions
     and the 'weak_spelling' check (word only in the noisy subtitles list while a
     dictionary word is one akshara away, e.g. స్వేచ్చ vs స్వేచ్ఛ).
     common (optional word -> bool): forms common in large Telugu corpora; such a word is not
-    listed as "not in dictionary", but every stronger check still applies to it."""
+    listed as "not in dictionary", but every stronger check still applies to it.
+    fixed (optional): auto-clean's book_fix log entries; each is shown for a glance, with the
+    OCR reading as the suggestion.
+    cut (optional): auto-clean's ocr_loop log entries: where a repetition loop was cut off."""
     counts = Counter(telugu.key(w) for paras in pages for p in paras for w in telugu.words(p))
     frequent = [w for w, n in counts.most_common() if n >= FREQUENT]
     flags: list[Flag] = []
@@ -97,8 +106,44 @@ def flag_book(pages: list[list[str]], lex: Lexicon, dic=None, common=None) -> li
         flags.append(Flag(f"p{pg}-{pi}-{s}", "high" if reason in HIGH else "low",
                           pg, pi, s, e, word, reason, sugg, _context(text, s, e)))
 
+    auto_spans = set()
+    for e in fixed or []:
+        pg, pi = e.get("page", 0), e.get("para", 0)
+        if not (1 <= pg <= len(pages) and 0 <= pi < len(pages[pg - 1])):
+            continue
+        text, new = pages[pg - 1][pi], e.get("new", "")
+        s = e.get("start", -1)
+        if text[s:s + len(new)] != new:
+            s = text.find(new)          # the paragraph was edited since: find the word again
+        if s < 0 or not new:
+            continue
+        auto_spans.add((pg, pi, s))
+        add(pg, pi, s, s + len(new), new, "auto_fixed", [e.get("old", "")], text)
+
+    for e in cut or []:
+        pg, tail = e.get("page", 0), (e.get("text") or "").strip()
+        if not (1 <= pg <= len(pages)) or not pages[pg - 1]:
+            continue
+        paras = pages[pg - 1]
+        word = tail.split()[-1] if tail.split() else ""
+        pi = next((i for i, t in enumerate(paras) if tail and tail in t), None)
+        if pi is None:
+            pi = next((i for i in range(len(paras) - 1, -1, -1) if word and word in paras[i]), len(paras) - 1)
+        text = paras[pi]
+        at = text.find(tail) + len(tail) if tail in text else (text.rfind(word) + len(word) if word in text else len(text))
+        s = max(0, at - len(word))
+        add(pg, pi, s, at, text[s:at], "ocr_loop", [], text)
+
     for pg, paras in enumerate(pages, 1):
         for pi, text in enumerate(paras):
+            # 0) a repetition loop still in the text (cleaned before loops were cut): one flag at
+            #    its start, and no word checks on the garbage
+            hit = loops.where(text) if len(text) >= loops.MIN_SPAN else None
+            if hit:
+                s = hit[0]
+                add(pg, pi, s, min(len(text), s + max(1, len(hit[1]))), text[s:s + max(1, len(hit[1]))],
+                    "ocr_loop", [], text)
+                continue
             # 1) OCR debris spanning a whole token: నము[దపు, ప్రపంచయా॥, ౧౧౧౧౧
             junk_spans = []
             for m in regex.finditer(r"\S+", text):
@@ -121,7 +166,7 @@ def flag_book(pages: list[list[str]], lex: Lexicon, dic=None, common=None) -> li
             for m in regex.finditer(r"[\w‌‍]+", text):
                 word = m.group()
                 s, e = m.start(), m.end()
-                if any(a <= s < b for a, b in junk_spans):
+                if any(a <= s < b for a, b in junk_spans) or (pg, pi, s) in auto_spans:
                     continue
 
                 reason, sugg = None, []

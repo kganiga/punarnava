@@ -99,6 +99,9 @@ def blocks_to_markdown(page: dict) -> str:
             pass       # imprint lines the layout model calls "Folio" (ప్రథమ ముద్రణ, వెల...): keep
         elif b.get("type") in SKIP_TYPES or b.get("label") in SKIP_LABELS:
             continue
+        if b.get("label") == "Footnote":        # footnotes.py links it to its mark in the body
+            out.append("[^]: " + " ".join(l.strip() for l in text.split("\n") if l.strip()))
+            continue
         prefix = HEADING_LABELS.get(b.get("label"))
         lines = [l.strip() for l in text.split("\n") if l.strip()]
         if prefix and (len(lines) == 1 or (len(lines) <= 3 and len(text) <= 80)):
@@ -204,7 +207,7 @@ def page_plan(pdf: Path, book: Path | None = None) -> list[tuple[int, str]]:
 
 def ocr_pdf(pdf: Path, book: Path, pages: str = "", dpi: int = DPI,
             clean: bool = True, resume: bool = True, progress=None, should_stop=None,
-            proofread: bool | None = None):
+            proofread: bool | None = None, text_layer: bool = True):
     """OCR a PDF into a book folder. Resumable: pages already done are skipped,
     so an overnight run that gets interrupted can simply be restarted.
 
@@ -214,6 +217,8 @@ def ocr_pdf(pdf: Path, book: Path, pages: str = "", dpi: int = DPI,
     progress(done, total, message) is called after each step (used by the app);
     should_stop() lets the app cancel between pages.
     proofread: run the optional Gemma proofreader (proofread.py); None = PUNARNAVA_PROOFREAD.
+    text_layer: pages of a typed PDF whose own text checks out as real Telugu (or can be rebuilt
+    from its font) skip OCR; see textlayer.py. False = OCR every page, as before.
     """
     report = progress or (lambda done, total, msg: print(msg))
     import fitz  # PyMuPDF
@@ -234,27 +239,70 @@ def ocr_pdf(pdf: Path, book: Path, pages: str = "", dpi: int = DPI,
         report(0, len(todo), f"{spreads} two-page spreads found: splitting them, "
                              f"{len(doc)} scans -> {len(plan)} book pages.")
 
-    report(0, len(todo), "Loading IndicOCR...")
-    t0 = time.time()
-    parser = load_model()
-    report(0, len(todo), f"Model loaded in {time.time() - t0:.0f}s ({getattr(parser, 'backend', 'IndicOCR')}). "
-                        f"{len(todo)} pages to do.")
+    typed = _typed_pages(doc, todo, report) if text_layer else {}
+    parser = None
+    if len(typed) < len(todo):
+        report(0, len(todo), "Loading IndicOCR...")
+        t0 = time.time()
+        parser = load_model()
+        report(0, len(todo), f"Model loaded in {time.time() - t0:.0f}s ({getattr(parser, 'backend', 'IndicOCR')}). "
+                            f"{len(todo) - len(typed)} pages to OCR.")
 
     from . import proofread as pr
     proof = None
-    if pr.enabled() if proofread is None else proofread:
+    if parser and (pr.enabled() if proofread is None else proofread):
         report(0, len(todo), "Loading the proofreader (Gemma 4 E2B)...")
         proof = pr.load()
     try:
-        _ocr_pages(parser, doc, todo, book, dpi, clean, report, should_stop, proof)
+        _ocr_pages(parser, doc, todo, book, dpi, clean, report, should_stop, proof, typed)
     finally:
-        getattr(parser, "close", lambda: None)()
+        if parser:
+            getattr(parser, "close", lambda: None)()
         if proof:
             proof.close()
 
 
-def _ocr_pages(parser, doc, todo, book, dpi, clean, report, should_stop, proof=None):
+def _typed_pages(doc, todo, report) -> dict:
+    """{book page number: textlayer.PageText} for the pages whose own text can be used."""
+    from . import textlayer
+    if not any(doc[idx].get_text("text").strip() for _, idx, part in todo if not part):
+        return {}                                   # a pure scan: nothing to check
+    report(0, len(todo), "This PDF has a text layer: checking whether its Telugu text is usable...")
+    found, kinds = {}, {}
+    for page_no, idx, part in todo:
+        if part:                                     # a split two-page scan is never typed
+            continue
+        pt = textlayer.read_page(doc, idx)
+        kinds[pt.kind] = kinds.get(pt.kind, 0) + 1
+        if pt.usable:
+            found[page_no] = pt
+    names = {"good": "typed text used as is", "repaired": "typed text rebuilt from the font",
+             "broken": "text layer unusable, OCR", "scan": "scans, OCR", "none": "no text, OCR"}
+    report(0, len(todo), "Pages: " + ", ".join(f"{n} {names[k]}" for k, n in kinds.items()) + ".")
+    return found
+
+
+def _typed_page(pt, doc, idx, page_no, book, dpi, body):
+    """Write one page from its text layer: image (for Review), JSON, Markdown. No OCR, no deskew."""
+    from . import textlayer
+    name = f"p{page_no:04d}"
+    img = _page_image(doc, idx, dpi, native=False)
+    _write_image(book / "images" / f"{name}.png", img)
+    page = textlayer.to_page(pt, doc[idx].rect, img.shape[1], img.shape[0], body)
+    page["image"] = str(book / "images" / f"{name}.png")
+    md = blocks_to_markdown(page)
+    _write_atomic(book / "text" / f"{name}.md", md)
+    _write_atomic(book / "json" / f"{name}.json", json.dumps(page, ensure_ascii=False, indent=1))
+    return md, page["source"]
+
+
+def _ocr_pages(parser, doc, todo, book, dpi, clean, report, should_stop, proof=None, typed=None):
     from . import figures, preprocess, spread
+    typed = typed or {}
+    body = None
+    if typed:
+        from . import textlayer
+        body = textlayer.body_size(doc)
     timing_path = book / "timing.json"
     timing = json.loads(timing_path.read_text(encoding="utf-8")) if timing_path.exists() else []
     cache = {}                                    # the other half of the spread being worked on
@@ -263,6 +311,14 @@ def _ocr_pages(parser, doc, todo, book, dpi, clean, report, should_stop, proof=N
             report(n - 1, len(todo), "Stopped. Run again to resume.")
             return
         name = f"p{page_no:04d}"
+        if page_no in typed:
+            t = time.time()
+            md, source = _typed_page(typed[page_no], doc, idx, page_no, book, dpi, body)
+            timing.append({"page": page_no, "scan": idx + 1, "part": part, "seconds": round(time.time() - t, 1),
+                           "chars": len(md), "source": source})
+            _write_atomic(timing_path, json.dumps(timing, indent=1))
+            report(n, len(todo), f"Page {page_no}: {source}, no OCR needed")
+            continue
         img_path = book / "images" / f"{name}.png"
         if part:
             if idx not in cache:
@@ -299,9 +355,13 @@ def _ocr_pages(parser, doc, todo, book, dpi, clean, report, should_stop, proof=N
                        "chars": len(md), "deskew": angle, "figures": len(page.get("figures", [])),
                        **({"proofread_seconds": proof_secs} if proof_secs is not None else {})})
         _write_atomic(timing_path, json.dumps(timing, indent=1))
-        left = (len(todo) - n) * secs / 60
+        left = sum(1 for t in todo[n:] if t[0] not in typed) * secs / 60
         report(n, len(todo), f"Page {page_no} ({where}): {secs:.1f}s, ~{left:.0f} min left")
 
-    avg = sum(r["seconds"] for r in timing) / len(timing)
+    ocrd = [r["seconds"] for r in timing if not r.get("source")]
+    if not ocrd:
+        report(len(todo), len(todo), "Done. Every page came from the PDF's own text: no OCR was needed.")
+        return
+    avg = sum(ocrd) / len(ocrd)
     report(len(todo), len(todo),
            f"Done. Average {avg:.1f}s/page -> 250-page book ~ {avg * 250 / 3600:.1f} hours")

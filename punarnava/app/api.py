@@ -224,13 +224,15 @@ class Api:
             "page_offset": meta.get("page_offset"),
             "picture_pages": meta.get("picture_pages", []),     # printed page = book page - page_offset
             "pages": self._page_count(d),
-            "ocr_done": len(list((d / "json").glob("p*.json"))) or len(list((d / "text").glob("p*.md"))),
-            "cleaned": (d / "clean").exists(),
+            "ocr_done": (len(list((d / "json").glob("p*.json"))) or len(list((d / "text").glob("p*.md")))
+                         or (self._page_count(d) if meta.get("final") else 0)),
+            "cleaned": (d / "clean").exists() or (d / "book.xml").exists(),
             "flagged": (d / "flags.json").exists(),
             "flags_total": len(flags),
             "flags_open": len(open_flags),
             "high_open": sum(f["priority"] == "high" for f in open_flags),
-            "approved": (d / ".approved").exists(),
+            "approved": (d / ".approved").exists() or bool(meta.get("final")),
+            "final": bool(meta.get("final")),
             "epub": (d / "book.epub").exists(),
             "pdf": (d / "book.pdf").exists(),
             "docx": (d / "book.docx").exists(),
@@ -246,7 +248,80 @@ class Api:
         s["timing"] = _read_json(d / "timing.json", [])
         s["autofix_log"] = _read_json(d / "autofix_log.json", [])[:300]
         s["lexicon"] = Lexicon().stats()
+        s["folder"] = str(d)
+        s["loops"] = _loop_pages(d)
         return s
+
+    def structure(self, book_id: str):
+        """The book's parts for the Structure view: the guess with your choices applied, and a
+        row per opening page (its role, first words, headings)."""
+        from .. import structure
+        d = self._book(book_id)
+        pages = self._clean_pages(d)
+        st = structure.resolve(pages, _read_json(d / "book.json", {}).get("structure"))
+        return {"structure": st, "rows": structure.preview(pages, st)}
+
+    def set_structure(self, book_id: str, change: dict):
+        """Store a choice: {"body_start": page} (story starts here), {"back_start": page|0},
+        {"chapter": page, "on": bool} (a chapter starts at this page), {"confirmed": true}."""
+        d = self._book(book_id)
+        meta = _read_json(d / "book.json", {})
+        s = dict(meta.get("structure") or {})
+        if "body_start" in change:
+            s["body_start"] = int(change["body_start"])
+        if "back_start" in change:
+            s["back_start"] = int(change["back_start"] or 0)
+        if "chapter" in change:
+            p = int(change["chapter"])
+            pages = set(s.get("chapter_pages", []))
+            drop = [x for x in s.get("not_chapters", []) if x[0] != p]
+            if change.get("on", True):
+                pages.add(p)
+            else:
+                pages.discard(p)
+                from .. import structure
+                paras = (self._clean_pages(d) + [[]] * p)[p - 1]
+                drop += [[p, i] for i, _, _ in structure.headings(paras)]   # its headings are not chapters
+            s["chapter_pages"], s["not_chapters"] = sorted(pages), drop
+        s["confirmed"] = True
+        meta["structure"] = s
+        _write_json(d / "book.json", meta)
+        return self.structure(book_id)
+
+    def final_plan(self, book_id: str):
+        """What Publish final copy would remove and keep, for its confirm dialog."""
+        from .. import finalcopy
+        return finalcopy.plan(self._book(book_id))
+
+    def _run_final(self, d: Path, o: dict):
+        """Make every format once more, then keep only the original PDF, book.xml (DocBook
+        master), the pictures and work.zip (OCR + review data)."""
+        from .. import finalcopy
+        if (d / "reread.json").exists():
+            raise RuntimeError("Pages are still being read again; finish that first.")
+        meta = _read_json(d / "book.json", {})
+        pages = self._clean_pages(d)
+        if not pages:
+            raise RuntimeError("Clean the book first")
+        self.job.report(0, 2, "Writing the master copy (book.xml)...")
+        r = finalcopy.finalize(d, pages, meta)
+        mb = lambda b: f"{b / 1048576:.0f} MB"
+        self.job.report(2, 2, f"Final copy kept: original PDF, book.xml, pictures and work data. "
+                              f"{mb(r['before'])} -> {mb(r['after'])}. Make any format again from the Publish step.")
+
+    def _run_reopen(self, d: Path, o: dict):
+        from .. import finalcopy
+        n = finalcopy.reopen(d, self.job.report)
+        self.job.report(1, 1, f"Reopened for editing: {n} page scans made again from the PDF.")
+
+    def repair(self, book_id: str):
+        """Read again only the pages whose OCR got stuck repeating itself; every other page,
+        and the review work on it, stays as it is (old files go to previous/ first)."""
+        d = self._book(book_id)
+        pages = _loop_pages(d)["pages"]
+        if not pages:
+            raise ValueError("No page needs repairing: none has repeated garbage left to read again.")
+        return self.reread(book_id, pages)
 
     # ---------------- jobs ----------------
 
@@ -449,7 +524,8 @@ class Api:
             self.job.reset()
             self.job.running, self.job.kind, self.job.book = True, kind, book_id
         target = {"ocr": self._run_ocr, "autofix": self._run_autofix, "flag": self._run_flag,
-                  "finish": self._run_finish, "publish": self._run_publish}[kind]
+                  "finish": self._run_finish, "publish": self._run_publish,
+                  "final": self._run_final, "reopen": self._run_reopen}[kind]
         threading.Thread(target=self._guard, args=(target, d, options), daemon=True).start()
         return True
 
@@ -582,7 +658,7 @@ class Api:
         """Clean the given pages (with the whole book's text as context) and replace their flags
         and review entries; other pages keep theirs."""
         texts = sorted((d / "text").glob("p[0-9][0-9][0-9][0-9].md"))
-        cleaned, log = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+        cleaned, log = self._autofix(texts)
         by_page = {int(f.stem[1:]): paras for f, paras in zip(texts, cleaned)}
         (d / "clean").mkdir(exist_ok=True)
         for n in pages:
@@ -590,6 +666,8 @@ class Api:
                 self._write_clean(d, n, by_page[n])
         if fresh:
             _write_json(d / "autofix_log.json", log.entries)
+        else:
+            _merge_loop_log(d, log, texts, pages)
         old = _read_json(d / "flags.json", {"flags": []})
         review = _read_json(d / "review.json", {})
         drop = set(pages)
@@ -600,7 +678,7 @@ class Api:
             _write_json(d / "review.json", review)
         self.dic.ready.wait(timeout=60)
         allp = self._clean_pages(d)
-        found = flagging.flag_book(allp, Lexicon(), self.dic, self._common())
+        found = flagging.flag_book(allp, Lexicon(), self.dic, self._common(), fixed=_book_fixes(d), cut=_book_cuts(d))
         keep = [f for f in old.get("flags", []) if f["page"] not in drop]
         add = [f for f in flagging.to_json(found) if f["page"] in drop]
         _write_json(d / "flags.json", {"summary": flagging.summary(found, [p for p in allp if p]),
@@ -621,7 +699,8 @@ class Api:
         if not new or not (d / "clean").exists():
             return
         texts = sorted((d / "text").glob("p*.md"))
-        cleaned, _ = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+        cleaned, log = self._autofix(texts)
+        _merge_loop_log(d, log, texts, new)
         by_page = {int(f.stem[1:]): paras for f, paras in zip(texts, cleaned)}
         for n in new:
             if n in by_page:
@@ -636,7 +715,7 @@ class Api:
         _write_json(d / "review.json", review)
         self.dic.ready.wait(timeout=60)
         pages = self._clean_pages(d)
-        fresh = flagging.flag_book(pages, Lexicon(), self.dic, self._common())
+        fresh = flagging.flag_book(pages, Lexicon(), self.dic, self._common(), fixed=_book_fixes(d), cut=_book_cuts(d))
         keep = [f for f in flags.get("flags", []) if f["page"] not in new]
         add = [f for f in flagging.to_json(fresh) if f["page"] in new]
         _write_json(d / "flags.json", {"summary": flagging.summary(fresh, pages),
@@ -704,7 +783,7 @@ class Api:
             if nxt.exists() and (d / "clean" / nxt.name).exists():
                 texts = sorted((d / "text").glob("p*.md"))
                 texts[texts.index(d / "text" / f"{name}.md")].write_text(md, encoding="utf-8")
-                cleaned, _ = autofix.autofix_book([f.read_text(encoding="utf-8") for f in texts], self._known_word, _wiki_has)
+                cleaned, _ = self._autofix(texts)
                 for f, paras in zip(texts, cleaned):
                     if f.name == nxt.name:
                         self._write_clean(d, int(f.stem[1:]), paras)
@@ -817,6 +896,12 @@ class Api:
             return None
         return lambda w: corpus.has(w, corpus.COMMON)
 
+    def _autofix(self, files) -> tuple:
+        """Auto-clean with every word list and this book's own vocabulary (booklex)."""
+        return autofix.autofix_book([f.read_text(encoding="utf-8") for f in files], self._known_word,
+                                    _wiki_has, self._common(), strong=self.dic.strong,
+                                    corrections=self.dic.lex.corrections)
+
     def _known_word(self, w: str) -> bool:
         """For auto-clean's line joins: a word list, or a known stem + ending."""
         lex = self.dic.lex
@@ -827,7 +912,8 @@ class Api:
         can leave gaps) is an empty list, so page numbers never shift."""
         files = sorted((d / "clean").glob("p[0-9][0-9][0-9][0-9].md"))
         if not files:
-            return []
+            from .. import finalcopy          # a final copy: the text lives in book.xml
+            return finalcopy.pages_from_master(d)
         out = [[] for _ in range(int(files[-1].stem[1:]))]
         for f in files:
             out[int(f.stem[1:]) - 1] = [p.strip() for p in f.read_text(encoding="utf-8").split("\n\n")
@@ -846,7 +932,7 @@ class Api:
             raise RuntimeError("Already cleaned. Re-running would discard review fixes; "
                                "confirm overwrite in the app.")
         self.job.report(0, 1, f"Cleaning {len(files)} pages...")
-        pages, log = autofix.autofix_book([f.read_text(encoding="utf-8") for f in files], self._known_word, _wiki_has)
+        pages, log = self._autofix(files)
         shutil.rmtree(d / "clean", ignore_errors=True)
         (d / "clean").mkdir()
         for f, paras in zip(files, pages):
@@ -862,7 +948,7 @@ class Api:
             raise RuntimeError("Run auto-fix first")
         self.job.report(0, 1, "Finding words to review...")
         self.dic.ready.wait(timeout=60)
-        flags = flagging.flag_book(pages, Lexicon(), self.dic, self._common())
+        flags = flagging.flag_book(pages, Lexicon(), self.dic, self._common(), fixed=_book_fixes(d), cut=_book_cuts(d))
         s = flagging.summary(flags, pages)
         _write_json(d / "flags.json", {"summary": s, "flags": flagging.to_json(flags)})
         (d / "review.json").unlink(missing_ok=True)
@@ -887,6 +973,8 @@ class Api:
         if not pages:
             raise RuntimeError("Nothing to publish yet")
         formats = [f for f in ("pdf", "epub", "docx", "md", "txt") if o.get(f, True)]
+        from .. import structure
+        pages = structure.mark(pages, structure.resolve(pages, meta.get("structure")))
         pages = [p for p in pages if p]          # pages not read yet leave no blank page
         r = publish.publish_all(d, pages, meta.get("title", ""), meta.get("author", ""), formats,
                                 o.get("page_size", publish.DEFAULT_PAGE), o.get("glossary", True),
@@ -1062,14 +1150,43 @@ class Api:
         paras[f["para"]] = text[:s] + value + text[s + len(f["word"]):]
         self._write_clean(d, f["page"], paras)
 
-    def _replace_everywhere(self, d: Path, word: str, value: str):
+    def _replace_everywhere(self, d: Path, word: str, value: str) -> int:
         pat = regex.compile(WORD_EDGE.format(regex.escape(word)))
+        count = 0
         for n, paras in enumerate(self._clean_pages(d), 1):
-            new = [pat.sub(value, p) for p in paras]
+            new = []
+            for p in paras:
+                q, k = pat.subn(value, p)
+                new.append(q); count += k
             if new != paras:
                 self._write_clean(d, n, new)
+        return count
+
+    def replace_everywhere(self, book_id: str, word: str, value: str):
+        """Read & compare: replace a word typed by the user in every page of the cleaned text."""
+        d = self._book(book_id)
+        if not (d / "clean").exists():
+            raise ValueError("Auto-clean the book first: whole-book changes apply to the cleaned text")
+        value = unicodedata.normalize("NFC", value.strip())
+        if not value:
+            raise ValueError("Type the correct word first")
+        return {"count": self._replace_everywhere(d, unicodedata.normalize("NFC", word), value)}
 
     # ---------------- misc ----------------
+
+    def quality_report(self, book_id: str, open_it: bool = False):
+        """Write quality.html / quality.json (report.py) from the book's current state."""
+        from .. import report
+        d = self._book(book_id)
+        pages = self._clean_pages(d)
+        if not pages:
+            raise RuntimeError("Auto-clean the book first")
+        common = self._common()
+        known = lambda w: self._known_word(w) or bool(common and common(w))  # noqa: E731
+        r = report.write(d, pages, _read_json(d / "book.json", {}).get("title", ""), known)
+        if open_it:
+            self.open_path(book_id, "quality.html")
+        return {k: v for k, v in r.items() if k != "per_page"}
 
     def open_path(self, book_id: str, name: str = ""):
         p = self._book(book_id) / name if name else self._book(book_id)
@@ -1131,6 +1248,58 @@ def _common_only(f: dict) -> bool:
     from .. import corpus
     return (f["priority"] == "low" and f["reason"] in ("unknown_rare", "near_common") and corpus.COMMON.exists()
             and corpus.has(f["word"], corpus.COMMON))
+
+
+def _book_fixes(d: Path) -> list:
+    """Letter fixes auto-clean made from this book's own evidence (autofix_log.json)."""
+    log = _read_json(d / "autofix_log.json", [])
+    return [e for e in log if isinstance(e, dict) and e.get("action") == "book_fix"]
+
+
+def _merge_loop_log(d: Path, log, texts: list, pages: list) -> None:
+    """Put the repetition loops auto-clean cut from these pages into autofix_log.json, in place of
+    the ones recorded for them before (the other pages' entries stay)."""
+    pages = set(pages)
+    new = []
+    for e in log.entries:
+        if e.get("action") == "ocr_loop" and 1 <= e["page"] <= len(texts):
+            n = int(texts[e["page"] - 1].stem[1:])
+            if n in pages:
+                new.append({**e, "page": n})
+    old = _read_json(d / "autofix_log.json", [])
+    keep = [e for e in old if not (isinstance(e, dict) and e.get("action") == "ocr_loop" and e.get("page") in pages)]
+    if new or len(keep) != len(old):
+        _write_json(d / "autofix_log.json", keep + new)
+
+
+def _book_cuts(d: Path) -> list:
+    """Repetition loops auto-clean cut off (autofix_log.json), for Review."""
+    log = _read_json(d / "autofix_log.json", [])
+    return [e for e in log if isinstance(e, dict) and e.get("action") == "ocr_loop"]
+
+
+def _loop_pages(d: Path) -> dict:
+    """Pages whose saved OCR still holds a repetition loop: {"pages": [...], "retried": [...]}
+    (retried: read again with the loop guard and still looping, so reading again will not help;
+    Review shows them). Cached on the json files' times."""
+    from .. import loops
+    files = sorted((d / "json").glob("p[0-9][0-9][0-9][0-9].json"))
+    stamp = (len(files), max((f.stat().st_mtime for f in files), default=0))
+    hit = _LOOP_CACHE.get(str(d))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    bad, tried = [], []
+    for f in files:
+        page = _read_json(f, {})
+        blocks = [b for b in page.get("blocks", []) if loops.is_loop(b.get("text") or "")]
+        if blocks:
+            (tried if all((b.get("loop") or {}).get("retried") for b in blocks) else bad).append(int(f.stem[1:]))
+    out = {"pages": bad, "retried": tried}
+    _LOOP_CACHE[str(d)] = (stamp, out)
+    return out
+
+
+_LOOP_CACHE: dict = {}
 
 
 def _wiki_has(w: str) -> bool:
@@ -1203,7 +1372,14 @@ def _live(self, book_id: str, since: int = 0, since_reading: int = 0):
     out["words"] = sum(counts.values())
     out["unique"] = len(counts)
     out["aksharas"] = sum(len(telugu.graphemes(w)) * n for w, n in counts.items())
+    out["page_aksharas"] = _page_aksharas(self, d)
     return out
+
+
+def _avg_ocr_seconds(timing: list) -> float | None:
+    """Average OCR time per page; pages taken from a typed PDF's own text don't count."""
+    ocrd = [t["seconds"] for t in timing if not t.get("source")]
+    return round(sum(ocrd) / len(ocrd), 1) if ocrd else None
 
 
 def _stats(self, book_id: str):
@@ -1221,9 +1397,49 @@ def _stats(self, book_id: str):
         "by_reason": flags.get("summary", {}).get("by_reason", {}),
         "flag_rate": flags.get("summary", {}).get("flag_rate", 0),
         "review_actions": actions,
-        "avg_seconds": round(sum(t["seconds"] for t in timing) / len(timing), 1) if timing else None,
+        "avg_seconds": _avg_ocr_seconds(timing),
         "dictionary": self.dic.stats(),
+        "page_aksharas": _page_aksharas(self, d),
     }
+
+
+def _page_aksharas(api: "Api", d: Path) -> list:
+    """Aksharas on each read page, in book order (the status strip's per-page bars)."""
+    files = _text_files(d)
+    stamp = (max((f.stat().st_mtime for f in files), default=0), len(files))
+    hit = api._counts_cache.get(("aks", d.name))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    out = [sum(len(telugu.graphemes(w)) for w in telugu.words(f.read_text(encoding="utf-8"))) for f in files]
+    api._counts_cache[("aks", d.name)] = (stamp, out)
+    return out
+
+
+_GLOSS = {}
+
+
+def _page_glossary(self, book_id: str, page: int, limit: int = 12):
+    """Old words on one page with their C.P. Brown / Janapada meaning (the live view's
+    పాత పదకోశం strip). Same rule as the glossary appendix; empty without those dictionaries."""
+    from .. import glossary
+    from ..dictionary import meanings_root
+    root = meanings_root()
+    stamp = (str(root),) + tuple((root / f"{n}.tsv").stat().st_mtime if (root / f"{n}.tsv").exists() else 0
+                                 for n in glossary.OLD_DICTS)
+    if _GLOSS.get("stamp") != stamp:
+        _GLOSS.update(stamp=stamp, src=glossary.load_sources(self.dic))
+    old, modern = _GLOSS["src"]
+    if not old:
+        return []
+    d = self._book(book_id)
+    files = _text_files(d)
+    if not 1 <= page <= len(files):
+        return []
+    paras = [p for p in files[page - 1].read_text(encoding="utf-8").split("\n\n") if p.strip()]
+    entries = glossary.build([paras], old, modern)
+    entries.sort(key=lambda e: -len(e.places))
+    return [{"word": e.word, "headword": e.headword, "meaning": e.meaning, "source": e.source}
+            for e in entries[:limit]]
 
 
 def _lookup(self, word: str, book_id: str = ""):
@@ -1313,6 +1529,7 @@ def _approve_word(self, word: str):
 
 Api.live = _live
 Api.stats = _stats
+Api.page_glossary = _page_glossary
 Api.lookup = _lookup
 Api.spellcheck = _spellcheck
 Api.compare = _compare

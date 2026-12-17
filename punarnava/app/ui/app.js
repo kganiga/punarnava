@@ -95,6 +95,8 @@ const REASONS = {
   auto_fixed: ["Fixed automatically (book evidence)", "#2f6f5e"], unknown_rare: ["Not in dictionary", "#9a8f7d"], other_script: ["Read as another script", "#a03a5a"],
   unpaired_quote: ["Quotation mark without its pair", "#6a6f8a"],
   ocr_loop: ["Reading got stuck repeating: check the scan", "#7a1f1f"],
+  made_up_line: ["Made-up line removed here: check the scan", "#8a2f4a"],
+  extra_line: ["Line may not be on the scan", "#a0466a"],
 };
 const STATUS = { known: "In dictionary", inflected: "Known word + ending", book: "Frequent in this book", unknown: "Not found" };
 const FROM = { pdf: "the PDF's details", filename: "the file name", "title page": "the title page" };
@@ -331,14 +333,16 @@ function nextStep(b) {
 
 function loopNote(b) {
   // pages whose OCR got stuck repeating itself ("... ... ..."): read only those again
-  const l = b.loops || {}, bad = l.pages || [], tried = l.retried || [];
-  if (!bad.length && !tried.length) return "";
+  const l = b.loops || {}, bad = l.pages || [], tried = l.retried || [], edge = l.unchecked || [];
+  if (!bad.length && !tried.length && !edge.length) return "";
   const list = a => a.slice(0, 12).join(", ") + (a.length > 12 ? "…" : "");
   return `<div class="next loopnote"><div class="ic-round">${ic("undo")}</div><div class="grow">
     ${bad.length ? `<b>${bad.length} page${bad.length > 1 ? "s" : ""} got stuck repeating the same thing (page ${list(bad)})</b>
     <span class="small muted">Repair reads only these pages again, with a guard against repeating. Every other page and your review work stay as they are.</span>` : ""}
     ${tried.length ? `<span class="small muted">Still repeating after a second reading: page ${list(tried)}. The repeats are left out of the book and Review shows each place to check against the scan.</span>` : ""}
-    </div>${bad.length ? `<button class="primary" data-act="repair" ${isRunning() ? "disabled" : ""}>Repair ${bad.length} page${bad.length > 1 ? "s" : ""}</button>` : ""}</div>`;
+    ${edge.length ? `<b>${edge.length} page${edge.length > 1 ? "s were" : " was"} read before the check for made-up lines</b>
+    <span class="small muted">Repair counts the lines on each scan and removes lines the reading made up from half a neighbouring line. No page is read again, your review work stays, and Review shows each place.</span>` : ""}
+    </div>${bad.length || edge.length ? `<button class="primary" data-act="repair" ${isRunning() ? "disabled" : ""}>Repair ${bad.length ? `${bad.length} page${bad.length > 1 ? "s" : ""}` : "book"}</button>` : ""}</div>`;
 }
 
 function renderOverview() {
@@ -445,7 +449,13 @@ async function act2(k) {
   if (k === "review") return openReview();
   if (k === "reread-all") return rereadPages("all");
   if (k === "repair") {
-    try { await api("repair", state.book.id); state.tab = "live"; state.job = await api("job_status"); renderBook(); poll(); }
+    try {
+      const r = await api("repair", state.book.id), e = r.edge_lines || {};
+      if (e.removed || e.doubtful) toast(`Made-up lines: ${e.removed} removed, ${e.doubtful} to check in Review`);
+      if ((r.pages || []).length) { state.tab = "live"; state.job = await api("job_status"); }
+      else await openBook(state.book.id);
+      renderBook(); poll();
+    }
     catch (e) { toast(e.message); }
     return;
   }

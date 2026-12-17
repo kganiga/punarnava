@@ -13,6 +13,8 @@ Reasons, strongest first:
   unpaired_quote a paragraph with an opening quotation mark and no closing one, or the reverse
                  (OCR often misses the small opening mark); low priority, never changed by itself
   ocr_loop       the recognizer got stuck repeating itself here; auto-clean cut the repeats off
+  made_up_line   a line made up from half a neighbouring line at a box edge was removed here
+  extra_line     this line may not be on the scan (more lines read than the box holds)
                  (or they are still in the text): the rest of that paragraph was never read, so
                  compare with the scan or read the page again
   auto_fixed     auto-clean changed this word from the book's own evidence (booklex): the
@@ -34,7 +36,7 @@ RARE = 2            # a word seen at most this often is suspicious if unknown
 CONTEXT = 30        # characters of context on each side
 
 
-HIGH = {"ocr_loop", "auto_fixed", "known_error", "bad_start", "mixed_script", "near_frequent", "junk_char", "other_script"}
+HIGH = {"ocr_loop", "made_up_line", "extra_line", "auto_fixed", "known_error", "bad_start", "mixed_script", "near_frequent", "junk_char", "other_script"}
 # Other Indic scripts (Devanagari .. Malayalam, minus Telugu): stylised titles are sometimes
 # read as Kannada etc. Such words have no Telugu letter, so without this they were never shown.
 OTHER_INDIC = regex.compile(r"[ऀ-௿ಀ-ൿ]")
@@ -88,6 +90,44 @@ def _repair(candidate: str, lex: Lexicon, counts: Counter, frequent: list[str]) 
     return _near(candidate, frequent)
 
 
+def _edge_flag(e: dict, pg: int, paras: list[str], add) -> None:
+    """made_up_line: a line the scan does not hold was removed next to e["text"] (flag the word
+    there). extra_line: an edge line that may not be on the scan (flag the whole line).
+    Text is matched with its spaces and line breaks ignored (auto-clean may rejoin lines)."""
+    want = "".join((e.get("text") or "").split())
+    if not want:
+        return
+    for pi, para in enumerate(paras):
+        where = [i for i, c in enumerate(para) if not c.isspace()]     # flat index -> para index
+        k = "".join(para[i] for i in where).find(want)
+        if k < 0:
+            continue
+        s, end = where[k], where[k + len(want) - 1] + 1
+        if e["action"] == "extra_line":
+            add(pg, pi, s, end, para[s:end], "extra_line", [], para)
+        elif e.get("at") == "start":
+            m = regex.match(r"\S+", para[s:])
+            add(pg, pi, s, s + m.end(), m.group(), "made_up_line", [], para)
+        else:
+            w = list(regex.finditer(r"\S+", para[:end]))[-1]
+            add(pg, pi, w.start(), w.end(), w.group(), "made_up_line", [], para)
+        return
+
+
+def edge_flags(pages: list[list[str]], entries: list[dict]) -> list[Flag]:
+    """Review flags for made_up_line / extra_line entries alone (no word checks)."""
+    out: list[Flag] = []
+
+    def add(pg, pi, s, e, word, reason, sugg, text):
+        out.append(Flag(f"p{pg}-{pi}-{s}", "high", pg, pi, s, e, word, reason, sugg, _context(text, s, e)))
+
+    for e in entries:
+        pg = e.get("page", 0)
+        if 1 <= pg <= len(pages) and pages[pg - 1]:
+            _edge_flag(e, pg, pages[pg - 1], add)
+    return out
+
+
 def flag_book(pages: list[list[str]], lex: Lexicon, dic=None, common=None, fixed=None,
               cut=None) -> list[Flag]:
     """dic (optional punarnava.dictionary.Dictionary) adds dictionary-based suggestions
@@ -125,6 +165,9 @@ def flag_book(pages: list[list[str]], lex: Lexicon, dic=None, common=None, fixed
         if not (1 <= pg <= len(pages)) or not pages[pg - 1]:
             continue
         paras = pages[pg - 1]
+        if e.get("action") in ("made_up_line", "extra_line"):
+            _edge_flag(e, pg, paras, add)
+            continue
         word = tail.split()[-1] if tail.split() else ""
         pi = next((i for i, t in enumerate(paras) if tail and tail in t), None)
         if pi is None:

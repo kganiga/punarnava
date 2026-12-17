@@ -127,3 +127,23 @@ def test_guard_retries_a_reading_the_backend_knows_got_stuck():
     with _LoopGuard(ocr, lambda r: PROSE + "చదివాడు.", stuck) as g:
         out = ocr.backend.transcribe([_Req(0)])
     assert out == [PROSE + "చదివాడు."] and g.log[0][1]["fixed"]
+
+
+def test_a_counting_run_is_a_loop_and_is_cut_before_the_numbers():
+    # కొండపొలం page 54: the decoder counted from 28 to past 287 after a place name
+    head = "రాత్రి వెళ్లారు.\n“ఎమోంట్ మర్దనటోనేటు, బ్రెజిల్,"
+    text = head + " " + ", ".join(str(n) for n in range(28, 290))
+    assert loops.is_loop(text)
+    assert loops.trim(text) == head
+    # Telugu digits and a step other than one count too
+    telugu = str.maketrans("0123456789", "౦౧౨౩౪౫౬౭౮౯")
+    assert loops.is_loop("వరుస: " + ", ".join(str(n).translate(telugu) for n in range(28, 60)))
+    assert loops.is_loop("వరుస: " + ", ".join(str(n) for n in range(10, 200, 5)))
+
+
+def test_a_few_numbers_in_prose_are_not_a_counting_loop():
+    for text in ["అధ్యాయాలు 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 చదవండి. " * 2,  # 14 in a row
+                 "1990, 1994, 1997, 2001, 2003, 2008, 2010, 2011, 2015, 2019, 2020, 2021, 2022, 2023, 2024, 2025",
+                 "పేజీలు 12, 45, 78, 101, 133, 160, 190, 215, 240, 266, 290, 310, 333, 350, 371, 390",
+                 "| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 |"]:
+        assert not loops.is_loop(text), text

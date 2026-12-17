@@ -315,13 +315,17 @@ class Api:
         self.job.report(1, 1, f"Reopened for editing: {n} page scans made again from the PDF.")
 
     def repair(self, book_id: str):
-        """Read again only the pages whose OCR got stuck repeating itself; every other page,
-        and the review work on it, stays as it is (old files go to previous/ first)."""
+        """Remove lines made up at box edges (pages read before that check), then read again
+        only the pages whose OCR got stuck repeating itself; every other page, and the review
+        work on it, stays as it is (old files go to previous/ first)."""
         d = self._book(book_id)
+        fixed = _fix_edge_lines(self, d)
         pages = _loop_pages(d)["pages"]
         if not pages:
+            if fixed["pages"]:
+                return {"pages": [], "edge_lines": fixed}
             raise ValueError("No page needs repairing: none has repeated garbage left to read again.")
-        return self.reread(book_id, pages)
+        return {**self.reread(book_id, pages), "edge_lines": fixed}
 
     # ---------------- jobs ----------------
 
@@ -1273,9 +1277,142 @@ def _merge_loop_log(d: Path, log, texts: list, pages: list) -> None:
 
 
 def _book_cuts(d: Path) -> list:
-    """Repetition loops auto-clean cut off (autofix_log.json), for Review."""
+    """For Review: repetition loops auto-clean cut off (autofix_log.json), and the lines made up
+    from half a neighbouring line that reading removed or doubted (json "edge_lines")."""
     log = _read_json(d / "autofix_log.json", [])
-    return [e for e in log if isinstance(e, dict) and e.get("action") == "ocr_loop"]
+    return [e for e in log if isinstance(e, dict) and e.get("action") == "ocr_loop"] + _edge_entries(d)
+
+
+_EDGE_CACHE: dict = {}
+
+
+def _edge_entries(d: Path) -> list:
+    from .. import edgelines
+    files = sorted((d / "json").glob("p[0-9][0-9][0-9][0-9].json"))
+    key = (str(d), len(files), max((f.stat().st_mtime for f in files), default=0))
+    if _EDGE_CACHE.get("key") != key:
+        out = []
+        for f in files:
+            page = _read_json(f, {})
+            out += edgelines.entries(int(f.stem[1:]), page.get("edge_lines") or [])
+        _EDGE_CACHE.update(key=key, entries=out)
+    return list(_EDGE_CACHE["entries"])
+
+
+def _cut_from_clean(paras: list[str], line: str):
+    """(para, start, end) of line in the cleaned paragraphs, spaces ignored, with the space or
+    line break that joined it to the rest; None if it is not there exactly once or is the whole
+    paragraph."""
+    want = "".join(line.split())
+    if len(want) < 2:
+        return None
+    hits = []
+    for pi, para in enumerate(paras):
+        where = [i for i, c in enumerate(para) if not c.isspace()]
+        flat = "".join(para[i] for i in where)
+        k = flat.find(want)
+        while k >= 0:
+            hits.append((pi, where[k], where[k + len(want) - 1] + 1))
+            k = flat.find(want, k + 1)
+    if len(hits) != 1:
+        return None
+    pi, s, e = hits[0]
+    para = paras[pi]
+    if not para[:s].strip() and not para[e:].strip():
+        return None
+    if para[e:].strip():
+        while e < len(para) and para[e].isspace():
+            e += 1
+    else:
+        while s > 0 and para[s - 1].isspace():
+            s -= 1
+    return pi, s, e
+
+
+def _fix_edge_lines(api, d: Path, pages=None) -> dict:
+    """Books read before the made-up line check: run it on every page read (or the given ones)
+    once, remove the lines it is sure of from the OCR and the cleaned text, and put flags on
+    them and on the doubtful ones. Review decisions stay: flags after a removed line move with
+    the text, and only flags on the removed line itself go."""
+    from .. import edgelines
+    from ..ocr import blocks_to_markdown
+    clean = (d / "clean").exists()
+    paras_by_page = api._clean_pages(d) if clean else []
+    flags = _read_json(d / "flags.json", None)
+    review = _read_json(d / "review.json", {})
+    removed, doubtful, touched = 0, 0, []
+    for f in sorted((d / "json").glob("p[0-9][0-9][0-9][0-9].json")):
+        n = int(f.stem[1:])
+        if pages is not None and n not in pages:
+            continue
+        page = _read_json(f, {})
+        if page.get("edge_checked") or not page.get("blocks") or str(page.get("source", "")).startswith("text-layer"):
+            continue
+        img = d / "images" / (page.get("image") or f"{f.stem}.png")
+        if not img.exists():
+            continue
+        before = [b.get("text") for b in page["blocks"]]
+        found = edgelines.remove(page["blocks"], img)
+        paras = paras_by_page[n - 1] if clean and n - 1 < len(paras_by_page) else None
+        for x in found:
+            if not x["sure"]:
+                continue
+            spot = _cut_from_clean(paras, x["line"]) if paras is not None else None
+            if paras is not None and spot is None:
+                # not in the cleaned text as read (edited since, or joined): keep it, ask instead
+                b = page["blocks"][x["block"]]
+                lines = b["text"].split("\n")
+                b["text"] = "\n".join(lines + [x["line"]] if x["side"] == "last" else [x["line"]] + lines)
+                x["sure"] = False
+                x.pop("anchor", None)
+                continue
+            if spot:
+                pi, s, e = spot
+                paras[pi] = paras[pi][:s] + paras[pi][e:]
+                if flags is not None:
+                    _shift_flags(flags, review, n, pi, s, e, paras[pi])
+            removed += 1
+        doubtful += sum(not x["sure"] for x in found)
+        page["edge_checked"] = True
+        if found:
+            page["edge_lines"] = [{**x, "order": page["blocks"][x["block"]].get("order", x["block"])} for x in found]
+            touched.append(n)
+            md = d / "text" / f"{f.stem}.md"
+            if md.exists() and any(b.get("text") != t for b, t in zip(page["blocks"], before)):
+                md.write_text(blocks_to_markdown(page), encoding="utf-8")
+            if paras is not None:
+                api._write_clean(d, n, paras)
+        _write_json(f, page)
+    if flags is not None and touched:
+        pages_now = api._clean_pages(d)
+        new = [e for e in _edge_entries(d) if e["page"] in touched]
+        have = {x["id"] for x in flags["flags"]}
+        add = [x for x in flagging.to_json(flagging.edge_flags(pages_now, new)) if x["id"] not in have]
+        flags["flags"] = sorted(flags["flags"] + add, key=lambda x: (x["page"], x["para"], x["start"]))
+        _write_json(d / "flags.json", flags)
+        _write_json(d / "review.json", review)
+    return {"removed": removed, "doubtful": doubtful, "pages": touched}
+
+
+def _shift_flags(flags: dict, review: dict, pg: int, pi: int, s: int, e: int, text: str) -> None:
+    """Text [s, e) of a paragraph was removed: drop the flags inside it, then move its later flags
+    (and their review decisions) back by its length."""
+    here = lambda x: x["page"] == pg and x["para"] == pi                     # noqa: E731
+    gone = [x for x in flags["flags"] if here(x) and x["end"] > s and x["start"] < e]
+    for x in gone:
+        review.pop(x["id"], None)
+    flags["flags"] = [x for x in flags["flags"] if not any(x is g for g in gone)]
+    moved = {}
+    for x in flags["flags"]:
+        if here(x) and x["start"] >= e:
+            old = x["id"]
+            x["start"] -= e - s
+            x["end"] -= e - s
+            x["id"] = f"p{pg}-{pi}-{x['start']}"
+            x["context"] = flagging._context(text, x["start"], x["end"])
+            if old in review:
+                moved[x["id"]] = review.pop(old)
+    review.update(moved)
 
 
 def _loop_pages(d: Path) -> dict:
@@ -1288,13 +1425,16 @@ def _loop_pages(d: Path) -> dict:
     hit = _LOOP_CACHE.get(str(d))
     if hit and hit[0] == stamp:
         return hit[1]
-    bad, tried = [], []
+    bad, tried, unchecked = [], [], []
     for f in files:
         page = _read_json(f, {})
         blocks = [b for b in page.get("blocks", []) if loops.is_loop(b.get("text") or "")]
         if blocks:
             (tried if all((b.get("loop") or {}).get("retried") for b in blocks) else bad).append(int(f.stem[1:]))
-    out = {"pages": bad, "retried": tried}
+        if page.get("blocks") and not page.get("edge_checked") \
+                and not str(page.get("source", "")).startswith("text-layer"):
+            unchecked.append(int(f.stem[1:]))
+    out = {"pages": bad, "retried": tried, "unchecked": unchecked}
     _LOOP_CACHE[str(d)] = (stamp, out)
     return out
 

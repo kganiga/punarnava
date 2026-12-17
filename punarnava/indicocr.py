@@ -129,7 +129,24 @@ def _detect_and_read(layout, ocr, image_path: str, retry=None, stuck=None) -> di
     record = {**page.as_record(), "markdown": page.markdown}
     clean(record["blocks"])
     guard.mark(record)
+    edges(record, image_path)
     return record
+
+
+def edges(record: dict, image_path) -> list:
+    """Remove lines the recognizer made up from half a neighbouring line at a box edge
+    (punarnava/edgelines.py) and note every finding in record["edge_lines"], for Review."""
+    from . import edgelines
+    try:
+        found = edgelines.remove(record["blocks"], image_path)
+    except Exception as e:                    # never lose a page over this check
+        print(f"edge line check skipped: {e}")
+        return []
+    record["edge_checked"] = True
+    if found:
+        record["edge_lines"] = [{**f, "order": record["blocks"][f["block"]].get("order", f["block"])}
+                                for f in found]
+    return found
 
 
 class _LoopGuard:

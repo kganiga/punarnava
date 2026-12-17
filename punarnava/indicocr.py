@@ -106,16 +106,47 @@ RETRY_SHRINK = 0.15
 
 
 def _tighter(image, f: float = RETRY_SHRINK):
-    """The block's crop without the top and bottom f of its height (slivers of other lines)."""
+    """The block's crop without the slivers of other lines at its top and bottom.
+
+    Where the rows of ink show a part line at an edge (a band touching the edge, much shorter
+    than the block's own lines), cut in the gap after it: the block's own lines all stay (a flat
+    15% off a four-line paragraph cut its first line away). Otherwise cut f of the height, but
+    never more than half a line."""
+    import numpy as np
+    from .edgelines import _bands, dark
+    w, h = image.size
+    bands = _bands(dark(np.asarray(image.convert("L"))).mean(axis=1)) if h >= 24 else []
+    inner = [e - s for s, e in bands if s > 1 and e < h - 1]
+    lh = float(np.median(inner)) if inner else 0.0
+    top, bottom = 0, h
+    if lh and len(bands) > 1:
+        s, e = bands[0]
+        if s <= 1 and e - s < 0.6 * lh:
+            top = (e + bands[1][0]) // 2
+        s, e = bands[-1]
+        if e >= h - 1 and e - s < 0.6 * lh:
+            bottom = (bands[-2][1] + s) // 2
+    if top or bottom < h:
+        return image.crop((0, top, w, bottom)) if bottom - top >= 24 else image
+    cut = int(h * f)
+    if lh:
+        cut = min(cut, int(lh / 2))
+    return image.crop((0, cut, w, h - cut)) if h - 2 * cut >= 24 else image
+
+
+def _flat(image, f: float = RETRY_SHRINK):
+    """The block's crop without the top and bottom f of its height."""
     w, h = image.size
     cut = int(h * f)
     return image.crop((0, cut, w, h - cut)) if h - 2 * cut >= 24 else image
 
 
-def _again(r):
-    """The same request with the tighter crop."""
+def _again(r, flat: bool = False):
+    """The same request with the tighter crop (flat: f off each edge, the last resort)."""
     from types import SimpleNamespace
-    return SimpleNamespace(prompt=r.prompt, image=_tighter(r.image))
+    if getattr(r, "trimmed", False):
+        return r
+    return SimpleNamespace(prompt=r.prompt, image=_flat(r.image) if flat else _tighter(r.image), trimmed=True)
 
 
 def _detect_and_read(layout, ocr, image_path: str, retry=None, stuck=None) -> dict:
@@ -129,7 +160,24 @@ def _detect_and_read(layout, ocr, image_path: str, retry=None, stuck=None) -> di
     record = {**page.as_record(), "markdown": page.markdown}
     clean(record["blocks"])
     guard.mark(record)
+    edges(record, image_path)
     return record
+
+
+def edges(record: dict, image_path) -> list:
+    """Remove lines the recognizer made up from half a neighbouring line at a box edge
+    (punarnava/edgelines.py) and note every finding in record["edge_lines"], for Review."""
+    from . import edgelines
+    try:
+        found = edgelines.remove(record["blocks"], image_path)
+    except Exception as e:                    # never lose a page over this check
+        print(f"edge line check skipped: {e}")
+        return []
+    record["edge_checked"] = True
+    if found:
+        record["edge_lines"] = [{**f, "order": record["blocks"][f["block"]].get("order", f["block"])}
+                                for f in found]
+    return found
 
 
 class _LoopGuard:
@@ -161,6 +209,9 @@ class _LoopGuard:
                         try:
                             again = self.retry(requests[i])
                             entry["retried"] = True
+                            if self.bad(again or t) and hasattr(requests[i], "image"):
+                                # the part lines were not the trouble: 15% off each edge instead
+                                again = self.retry(_again(requests[i], flat=True))
                             if again and not self.bad(again):
                                 out[i] = again
                                 entry["fixed"] = True

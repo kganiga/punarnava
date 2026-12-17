@@ -282,3 +282,18 @@ def test_replace_everywhere_typed_word(api, tmp_path):
     assert "ఆగలేదు" not in text() and text().count("ఆగిపోలేదు") == n
     with pytest.raises(ValueError):
         api.replace_everywhere(b, "ఆగిపోలేదు", "  ")
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows taskbar only")
+def test_window_gets_own_taskbar_identity():
+    """Store Python's package icon would otherwise show on the taskbar: the window carries its own."""
+    import ctypes
+    from punarnava.app.main import ICON, set_window_identity
+    user32 = ctypes.windll.user32
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    hwnd = user32.CreateWindowExW(0, "STATIC", "punarnava-test", 0, 0, 0, 10, 10, None, None, None, None)
+    assert hwnd
+    try:
+        set_window_identity([hwnd], "Punarnava.Test", ICON, "Punarnava")
+    finally:
+        user32.DestroyWindow(ctypes.c_void_p(hwnd))

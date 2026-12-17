@@ -100,10 +100,15 @@ def _windows_icon_when_shown(window):
         return
 
     def apply():
+        hwnds = _own_windows()
         try:
-            set_window_icon(_own_windows(), ICON)
+            set_window_icon(hwnds, ICON)
         except Exception as e:
             print(f"window icon not set: {e}")
+        try:
+            set_window_identity(hwnds, APP_ID, ICON, "Punarnava")
+        except Exception as e:
+            print(f"taskbar identity not set: {e}")
 
     try:
         window.events.shown += apply
@@ -146,6 +151,60 @@ def set_window_icon(hwnds, ico: Path):
         for hwnd in hwnds:
             user32.SendMessageW(hwnd, WM_SETICON, which, h)
 
+
+def set_window_identity(hwnds, app_id: str, ico: Path, name: str):
+    """Give each window its own taskbar identity (AppUserModelID, icon, name, relaunch command).
+
+    Python from the Microsoft Store runs inside its package, so the taskbar ignores the process's
+    SetCurrentProcessExplicitAppUserModelID and WM_SETICON and shows the Python package icon.
+    Properties set on the window itself win over the package."""
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+
+        def __init__(self, text):
+            u = uuid.UUID(text)
+            super().__init__(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+
+    class PROPERTYKEY(ctypes.Structure):
+        _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+    class PROPVARIANT(ctypes.Structure):
+        _fields_ = [("vt", wintypes.USHORT), ("r1", wintypes.WORD), ("r2", wintypes.WORD),
+                    ("r3", wintypes.WORD), ("text", ctypes.c_wchar_p), ("pad", ctypes.c_void_p)]
+
+    fmtid = "{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}"            # PKEY_AppUserModel_*
+    iid = GUID("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")        # IPropertyStore
+    exe = Path(sys.executable)
+    exe = exe.with_name("pythonw.exe") if exe.with_name("pythonw.exe").exists() else exe
+    values = [(5, app_id),                                       # ID
+              (3, f"{ico},0"),                                   # RelaunchIconResource
+              (2, f'"{exe}" -m punarnava.app'),                  # RelaunchCommand
+              (4, name)]                                         # RelaunchDisplayNameResource
+    get_store = ctypes.windll.shell32.SHGetPropertyStoreForWindow
+    get_store.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p]
+    for hwnd in hwnds:
+        store = ctypes.c_void_p()
+        hr = get_store(hwnd, ctypes.byref(iid), ctypes.byref(store))
+        if hr:
+            raise OSError(f"SHGetPropertyStoreForWindow failed ({hr & 0xFFFFFFFF:#x})")
+        vtbl = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        set_value = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY),
+                                       ctypes.POINTER(PROPVARIANT))(vtbl[6])
+        commit = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vtbl[7])
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+        try:
+            for pid, text in values:
+                pv = PROPVARIANT(vt=31, text=text)               # VT_LPWSTR
+                hr = set_value(store, ctypes.byref(PROPERTYKEY(GUID(fmtid), pid)), ctypes.byref(pv))
+                if hr:
+                    raise OSError(f"setting taskbar property {pid} failed ({hr & 0xFFFFFFFF:#x})")
+            commit(store)
+        finally:
+            release(store)
 
 def main(argv=None):
     _log_when_windowless()

@@ -355,12 +355,7 @@ function renderOverview() {
   const fill = Math.max(0, (Math.max(lastDone, act) + (act >= 0 ? 0.5 : 0)) / 5 * 100);
   const [icn, title, sub] = nextStep(b);
   const finished = b.pdf || b.epub || b.docx;
-  $("#tabBody").innerHTML = `${finished ? doneHeroHtml(b, s) : ""}
-    <div class="stats" ${finished ? "hidden" : ""}>
-      ${[["Pages", b.pages], ["Aksharas", s.aksharas], ["Words", s.words], ["Unique words", s.unique],
-         ["To review", b.flags_open, "accent"], ["Lexicon", s.dictionary?.words]].map(([l, v, c]) =>
-        `<div class="stat ${c || ""}"><div class="v" data-count="${v || 0}">0</div><div class="l">${l}</div></div>`).join("")}
-    </div>
+  $("#tabBody").innerHTML = `${finished ? doneHeroHtml(b) : ""}
     <div class="pipe">
       <div class="nodes"><div class="track"><i id="trackFill"></i></div>
         ${ss.map((x, i) => `<div class="node ${x.s}">
@@ -1632,12 +1627,12 @@ function stripHtml(over = {}) {
     ? `${ic("live")} ${done}/${b.pages} pages <small>${avg ? `${Math.round(avg)} s/page` : "measuring…"}</small>`
     : busy ? `${ic("live")} ${kindName[state.job.kind] || "Working"}… <small>${esc((state.job.message || "").slice(0, 34))}</small>`
     : `${ic("check")} ${done}/${b.pages} pages <small>${esc(stageLabel(b))}</small>`;
-  return `<div class="card st-card"><div class="hd"><span class="cap">Book status</span><i class="st-dot ${busy ? "busy" : ""}"></i></div>
-      <div class="st-pill ${busy ? "busy" : ""}">${pill}</div>
-      <div class="st-foot"><span class="chipx">Offline · on this computer</span><span class="chipx">${eta ? `ETA ${eta}` : `${fmt(s.words || 0)} words`}</span></div></div>
-    <div class="card flow-card">${flowSvg(b, over)}</div>
-    <div class="card ak-card"><div class="hd"><span class="big" id="akBig" data-v="${over.aksharas ?? s.aksharas ?? 0}" data-to="${over.aksharas ?? s.aksharas ?? 0}">${fmt(over.aksharas ?? s.aksharas ?? 0)}</span><span class="cap">Aksharas read</span></div>
-      ${pageBars(s.page_aksharas || [], b.pages, over.reading || state.live?.shown)}</div>`;
+  const review = b.flagged ? (b.flags_open ? fmt(b.flags_open) : "done") : "–";
+  // only what decides the next step: pages read, words left to review (and what is running now)
+  return `<div class="card st-card st-two">
+      <div class="st-num"><span class="cap">Pages read</span><b>${done}/${b.pages}</b>${eta ? `<small>ETA ${eta}</small>` : ""}</div>
+      <div class="st-num" ${b.flagged && b.flags_open ? `data-act="review" role="button" title="Open Review"` : ""}><span class="cap">Left to review</span><b>${review}</b></div>
+      ${busy ? `<div class="st-pill busy">${pill}</div>` : ""}</div>`;
 }
 function bindStrip() {
   $$("#strip [data-act]").forEach(el => el.onclick = () => act2(el.getAttribute("data-act")));
@@ -1792,17 +1787,7 @@ function liveTeleHtml() {
     <div class="card tl-card spd" id="lvSpeed">${speedChart(state.book.timing, state.book.pages)}</div>`;
 }
 
-function doneHeroHtml(b, s) {
-  const decided = b.flags_total - b.flags_open;
-  const fixes = (b.autofix_log || []).length;
-  const avg = s.avg_seconds;
-  const rows = [
-    ["Read the scans", `${b.ocr_done} of ${b.pages} pages${avg ? ` · ${dur(avg)} a page` : ""}`, `${b.pages}p`, "var(--teal)"],
-    ["Auto-clean", `${fixes} changes logged: page numbers, headers, stamps, broken lines`, `${fixes} fixed`, "var(--saffron)"],
-    ["Dictionary check", `${fmt(b.flags_total)} words flagged of ${fmt(s.words)}`, s.flag_rate ? `${(s.flag_rate * 100).toFixed(1)}%` : "–", "var(--blue)"],
-    ["Review", b.flags_open ? `${decided} decided · ${b.flags_open} still open` : `all ${b.flags_total} flagged words decided`, b.flags_open ? `${b.flags_open} open` : "done", b.flags_open ? "var(--accent)" : "var(--teal)"],
-    ["Typeset & publish", "6×9 PDF in Mandali, EPUB, Word, Markdown, text, with the old-words glossary", `${FORMATS.filter(([f]) => b[f]).length} files`, "var(--warn)"],
-  ];
+function doneHeroHtml(b) {
   const big = [["pdf", "PDF", "Open the print PDF", "6×9 book, Mandali, with glossary", ""], ["docx", "DOCX", "Open Word .docx", "editable Telugu document", "word"]].filter(([f]) => b[f]);
   const small = FORMATS.filter(([f]) => b[f] && !["pdf", "docx"].includes(f));
   return `<div class="done-hero">
@@ -1810,14 +1795,7 @@ function doneHeroHtml(b, s) {
       <div class="grow"><h3 class="ui">${b.flags_open ? "Files made" : "Book finished"} <span class="tagok">Unicode text ready</span></h3>
         <p>${b.flags_open ? `Files made · ${b.flags_open} words still unreviewed: remake after review for the cleanest text` : "Digitised, reviewed and typeset. The book is ready to read, print or share."}</p></div>
       <div class="row"><button data-go="compare">Read &amp; compare</button>${b.flags_open ? `<button data-act="review">Review · ${b.flags_open}</button>` : ""}<button data-act="report">Quality report</button><button class="primary" data-act="add">${ic("plus")} Add another book</button></div></div>
-    <div class="dh-stats">
-      <div class="card"><span class="cap">Pages digitised</span><b>${b.ocr_done}</b><span>${avg ? `${dur(avg)} a page` : "&nbsp;"}</span></div>
-      <div class="card"><span class="cap">Words</span><b>${fmt(s.words)}</b><span>${fmt(s.aksharas)} aksharas · ${fmt(s.unique)} different</span></div>
-      <div class="card warm"><span class="cap">Auto-clean fixes</span><b>${fixes}</b><span>every one logged</span></div>
-      <div class="card cool"><span class="cap">Words reviewed</span><b>${decided}/${b.flags_total}</b><span>flagged words you decided</span></div></div>
-    <div class="dh-grid">
-      <div class="card"><span class="cap">Stage by stage</span><div class="stage-list">${rows.map(([t, d, e, c]) =>
-        `<div class="stage-row" style="--c:${c}"><i></i><div><b>${t}</b><span>${esc(d)}</span></div><em>${esc(e)}</em></div>`).join("")}</div></div>
+    <div class="dh-grid one">
       <div class="card"><span class="cap">Your book files</span>
         <div class="big-files">${big.map(([f, badge, t, d, cls]) => `<button class="bigfile ${cls}" data-act="open:book.${f}"><span class="badge">${badge}</span><div><b>${t}</b><span>${d}</span></div>${ic("next")}</button>`).join("")}</div>
         <div class="smallfiles">${small.map(([f, l, d]) => `<button class="file-chip" data-act="open:book.${f}" title="Open the ${l} file"><b>${l}</b><span>${d}</span></button>`).join("")}</div>

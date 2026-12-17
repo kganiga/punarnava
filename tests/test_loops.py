@@ -147,3 +147,19 @@ def test_a_few_numbers_in_prose_are_not_a_counting_loop():
                  "పేజీలు 12, 45, 78, 101, 133, 160, 190, 215, 240, 266, 290, 310, 333, 350, 371, 390",
                  "| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 |"]:
         assert not loops.is_loop(text), text
+
+
+def test_second_reading_keeps_every_whole_line_of_a_tall_paragraph():
+    # page 54 of a real book: a flat 15% off a four-line paragraph cut its first line away
+    from PIL import Image, ImageDraw
+    from punarnava.indicocr import _tighter
+    img = Image.new("L", (900, 254), 255)
+    d = ImageDraw.Draw(img)
+    for y in (17, 75, 131, 190):                       # the paragraph's own lines
+        d.rectangle((20, y, 880, y + 38), fill=0)
+    d.rectangle((20, 0, 880, 3), fill=0)               # the line above's descenders
+    d.rectangle((20, 241, 880, 254), fill=0)           # the top of the next paragraph's line
+    t = _tighter(img)
+    assert 200 <= t.size[1] < 254
+    rows = [y for y in range(t.size[1]) if min(t.crop((0, y, 900, y + 1)).getdata()) == 0]
+    assert len(rows) == 4 * 39                         # all four lines, nothing of the others
